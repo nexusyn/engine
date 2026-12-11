@@ -223,18 +223,26 @@ func setCompileWatermark(ctx context.Context, pool *pgxpool.Pool, orgID int64, t
 	return err
 }
 
-// gatherNewSources lê as fontes (memory/knowledge) vivas criadas DEPOIS de `since`,
-// mais antigas primeiro, até `limit`. Retorna os Docs + o created_at máximo (novo
-// watermark). RLS via RunWithTenantReadOnly.
+// gatherNewSources lê as fontes (memory/knowledge) vivas da ORG (sem user_id) criadas
+// ou editadas DEPOIS de `since`, mais antigas primeiro, até `limit`. Retorna os Docs +
+// o instante máximo (novo watermark). RLS via RunWithTenantReadOnly.
 func gatherNewSources(ctx context.Context, pool *pgxpool.Pool, orgID int64, since time.Time, limit int) ([]compile.Doc, time.Time, error) {
 	var docs []compile.Doc
 	maxTS := since
 	err := tenant.RunWithTenantReadOnly(ctx, pool, orgID, func(tx pgx.Tx) error {
 		rows, e := tx.Query(ctx,
-			`SELECT id, title, content, COALESCE(project, ''), created_at FROM pages
+			`SELECT id, title, content, COALESCE(project, ''),
+			        GREATEST(created_at, COALESCE(content_changed_at, created_at)) AS changed
+			 FROM pages
 			 WHERE organization_id = $1 AND valid_to IS NULL
-			   AND domain IN ('memory','knowledge') AND created_at > $2
-			 ORDER BY created_at ASC LIMIT $3`, orgID, since, limit)
+			   AND domain IN ('memory','knowledge')
+			   -- Nova OU editada depois da marca d'água (memória editada volta a ser destilada).
+			   AND GREATEST(created_at, COALESCE(content_changed_at, created_at)) > $2
+			   -- Memória de usuário final NÃO entra no compile: o derivado (wiki/lição/
+			   -- decisão/erro) nasce sem user_id = visível a todos os usuários da org,
+			   -- então destilar vazaria o fato de um usuário para os outros.
+			   AND user_id IS NULL
+			 ORDER BY changed ASC LIMIT $3`, orgID, since, limit)
 		if e != nil {
 			return e
 		}

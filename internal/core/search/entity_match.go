@@ -62,7 +62,7 @@ const (
 //
 // Falha graceful: erro de DB retorna nil + erro. Caller (runHybrid) trata o
 // sinal como opcional.
-func entityMatchSearch(ctx context.Context, tx pgx.Tx, query string, limit int, domain, project string, asOf *time.Time) ([]int64, error) {
+func entityMatchSearch(ctx context.Context, tx pgx.Tx, query string, limit int, f PageFilter, asOf *time.Time) ([]int64, error) {
 	if query == "" {
 		return nil, nil
 	}
@@ -82,10 +82,8 @@ func entityMatchSearch(ctx context.Context, tx pgx.Tx, query string, limit int, 
 
 	// $1 = query, $2 = asOf (se setado), $N = domain/limit (depende).
 	args := []any{query}
-	paramN := 2
 	if asOf != nil {
 		args = append(args, *asOf)
-		paramN = 3
 	}
 
 	// ents: entidades match + similaridade (alias match conta como 1.0), capadas.
@@ -134,18 +132,9 @@ func entityMatchSearch(ctx context.Context, tx pgx.Tx, query string, limit int, 
 		WHERE TRUE
 		  %s`, entValidFilter, entValidFilter, entityMatchCap, entityDegreeDamping, edgeValidFilter, pageCreatedFilter)
 
-	if domain != "" {
-		args = append(args, domain)
-		sql += fmt.Sprintf(" AND p.domain = $%d", paramN)
-		paramN++
-	}
-	if project != "" {
-		args = append(args, project)
-		sql += fmt.Sprintf(" AND (p.project = $%d OR p.project IS NULL)", paramN)
-		paramN++
-	}
+	sql, args = f.appendSQL(sql, args)
 	args = append(args, limit)
-	sql += fmt.Sprintf(" ORDER BY mp.whits DESC, c.position ASC LIMIT $%d", paramN)
+	sql += fmt.Sprintf(" ORDER BY mp.whits DESC, c.position ASC LIMIT $%d", len(args))
 
 	rows, err := tx.Query(ctx, strings.TrimSpace(sql), args...)
 	if err != nil {

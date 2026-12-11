@@ -101,6 +101,10 @@ type Options struct {
 	Mode     string // hybrid | vector | fts (search mode)
 	Domain   string // filtrar por domain
 	Project  string // filtrar por projeto na org ("" = todos; filtrado inclui globais project IS NULL)
+	UserID   string // filtrar por usuário final ("" = todos; filtrado inclui as da org user_id IS NULL)
+
+	// Metadata filtra as fontes por pages.metadata (ver search.ParseMetaFilter).
+	Metadata *search.MetaFilter
 
 	// MultiHop ativa sub-query fan-out: LLM decompõe a pergunta em fatos
 	// atômicos, search em cada, RRF unifica. Útil pra perguntas multi-fato
@@ -427,6 +431,8 @@ func (s *Service) Query(ctx context.Context, orgID int64, opts Options) (*Respon
 			Mode:      mode,
 			Domain:    opts.Domain,
 			Project:   opts.Project,
+			UserID:    opts.UserID,
+			Metadata:  opts.Metadata,
 			AsOf:      asOf,
 			Diversify: diversifyCounts && IsCountQuery(opts.Question),
 		})
@@ -502,7 +508,10 @@ func (s *Service) Query(ctx context.Context, orgID int64, opts Options) (*Respon
 	// Memory + ByteRover first-class facts.
 	var knownFacts []PreferenceFact
 	var userProfile profile.Profile
-	if s.pool != nil && IsPreferenceQuery(opts.Question) {
+	// Com user_id, NÃO injeta: preferências conhecidas e perfil são agregados da ORG
+	// inteira (todos os usuários) — injetar vazaria fatos de outro usuário final.
+	// As fontes (chunks) já vêm filtradas por usuário. Perfil por usuário = futuro.
+	if s.pool != nil && opts.UserID == "" && IsPreferenceQuery(opts.Question) {
 		if facts, lerr := LoadKnownFacts(ctx, s.pool, orgID, "", 30); lerr == nil {
 			knownFacts = facts
 		}
@@ -605,6 +614,7 @@ func (s *Service) searchMultiHop(ctx context.Context, orgID int64, opts Options,
 		// Falha graceful: search da pergunta original
 		return s.search.Search(ctx, orgID, search.Options{
 			Query: opts.Question, Limit: searchLimit, Mode: mode, Domain: opts.Domain, Project: opts.Project,
+			UserID: opts.UserID, Metadata: opts.Metadata,
 			Diversify: diversifyCounts && IsCountQuery(opts.Question),
 		})
 	}
@@ -624,6 +634,7 @@ func (s *Service) searchMultiHop(ctx context.Context, orgID int64, opts Options,
 	for _, q := range queries {
 		r, err := s.search.Search(ctx, orgID, search.Options{
 			Query: q, Limit: perQueryLimit, Mode: mode, Domain: opts.Domain, Project: opts.Project,
+			UserID: opts.UserID, Metadata: opts.Metadata,
 			Diversify: diversifyCounts && IsCountQuery(opts.Question),
 		})
 		if err != nil {

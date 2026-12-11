@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -24,12 +25,15 @@ import (
 //   - Auth via Bearer token (igual OpenAI)
 //   - Default model `MiniMax-M3.1-Flash`
 type MiniMaxProvider struct {
-	apiKey  string
-	model   string
-	baseURL string
-	timeout time.Duration
-	client  *http.Client
-	limiter *rate.Limiter
+	apiKey string
+	model  string
+	// fallbackModel é o modelo reserva (default MiniMax-M4): assume quando o
+	// model principal falha com erro transitório ou some do catálogo. Vazio = sem reserva.
+	fallbackModel string
+	baseURL       string
+	timeout       time.Duration
+	client        *http.Client
+	limiter       *rate.Limiter
 }
 
 func NewMiniMax(cfg config.ProviderConfig) *MiniMaxProvider {
@@ -47,13 +51,24 @@ func NewMiniMax(cfg config.ProviderConfig) *MiniMaxProvider {
 	if timeout == 0 {
 		timeout = 60 * time.Second
 	}
+	fallback := strings.ReplaceAll(strings.TrimSpace(cfg.FallbackModel), " ", "-")
+	switch {
+	case fallback == "":
+		fallback = DefaultMiniMaxFallbackModel
+	case strings.EqualFold(fallback, "off"), strings.EqualFold(fallback, "none"):
+		fallback = ""
+	}
+	if strings.EqualFold(fallback, model) {
+		fallback = ""
+	}
 	return &MiniMaxProvider{
-		apiKey:  cfg.APIKey,
-		model:   model,
-		baseURL: baseURL,
-		timeout: timeout,
-		client:  &http.Client{Timeout: timeout},
-		limiter: newLimiter(cfg.RateLimitRPS),
+		apiKey:        cfg.APIKey,
+		model:         model,
+		fallbackModel: fallback,
+		baseURL:       baseURL,
+		timeout:       timeout,
+		client:        &http.Client{Timeout: timeout},
+		limiter:       newLimiter(cfg.RateLimitRPS),
 	}
 }
 
@@ -105,7 +120,42 @@ type minimaxResponse struct {
 	} `json:"base_resp"`
 }
 
+// DefaultMiniMaxFallbackModel é a reserva padrão do MiniMax (M4, lançado 2026-12-03).
+const DefaultMiniMaxFallbackModel = "MiniMax-M4"
+
+// minimaxShouldFallback diz se vale repetir a chamada no modelo reserva:
+// erro transitório (429/408/5xx/rede/timeout, igual ao Router) OU o modelo
+// principal saiu do catálogo ("unknown model", que a API devolve como 400 /
+// app err 2013 e o Router trataria como não-retryable).
+func minimaxShouldFallback(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isRetryable(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown model") || strings.Contains(msg, "model not found") ||
+		strings.Contains(msg, "model does not exist") || strings.Contains(msg, "invalid model")
+}
+
+// Complete chama o modelo principal; se ele falhar por indisponibilidade ou
+// descontinuação, repete uma vez no modelo reserva (MINIMAX_FALLBACK_MODEL).
 func (m *MiniMaxProvider) Complete(ctx context.Context, prompt Prompt) (Result, error) {
+	res, err := m.completeWith(ctx, prompt, m.model)
+	if err == nil || m.fallbackModel == "" || !minimaxShouldFallback(err) || ctx.Err() != nil {
+		return res, err
+	}
+	slog.Warn("minimax: modelo principal falhou, usando reserva",
+		"model", m.model, "fallback", m.fallbackModel, "err", err)
+	res2, err2 := m.completeWith(ctx, prompt, m.fallbackModel)
+	if err2 != nil {
+		return Result{}, err2
+	}
+	return res2, nil
+}
+
+func (m *MiniMaxProvider) completeWith(ctx context.Context, prompt Prompt, model string) (Result, error) {
 	if m.apiKey == "" {
 		return Result{}, errors.New("minimax: API key não configurada")
 	}
@@ -122,7 +172,7 @@ func (m *MiniMaxProvider) Complete(ctx context.Context, prompt Prompt) (Result, 
 
 	effort, maxOut := minimaxReasoningAndTokens(prompt)
 	body := minimaxRequest{
-		Model:           m.model,
+		Model:           model,
 		Messages:        messages,
 		MaxTokens:       maxOut,
 		Temperature:     prompt.Temperature,
@@ -166,17 +216,8 @@ func (m *MiniMaxProvider) Complete(ctx context.Context, prompt Prompt) (Result, 
 	// 1039/1042 rate, etc.) viram *HTTPError 5xx → o Router cai pro fallback
 	// (ollama-turbo). Request-bugs (auth, saldo, params inválidos) ficam
 	// não-retryable: trocar de provider não resolve.
-	if code := mr.BaseResp.StatusCode; code != 0 && code != 200 {
-		switch code {
-		case 1004, 1008, 2013, 2049: // auth / saldo / params inválidos / key inválida
-			return Result{}, fmt.Errorf("minimax: app err %d: %s", code, mr.BaseResp.StatusMsg)
-		default:
-			return Result{}, &HTTPError{
-				Status:   http.StatusBadGateway,
-				Body:     fmt.Sprintf("app err %d: %s", code, mr.BaseResp.StatusMsg),
-				Provider: "minimax",
-			}
-		}
+	if err := minimaxAppErr(mr.BaseResp.StatusCode, mr.BaseResp.StatusMsg); err != nil {
+		return Result{}, err
 	}
 
 	if len(mr.Choices) == 0 {
@@ -186,11 +227,32 @@ func (m *MiniMaxProvider) Complete(ctx context.Context, prompt Prompt) (Result, 
 	return Result{
 		Content:   stripThinking(mr.Choices[0].Message.Content),
 		Provider:  m.Name(),
-		Model:     m.model,
+		Model:     model,
 		TokensIn:  mr.Usage.PromptTokens,
 		TokensOut: mr.Usage.CompletionTokens,
 		LatencyMs: int(time.Since(start).Milliseconds()),
 	}, nil
+}
+
+// minimaxAppErr traduz o base_resp do MiniMax (erro de aplicação com HTTP 200).
+// Erros server-side/transitórios (1000 unknown/"520", 1002 rate-limited, 1027,
+// 1039/1042 rate, etc.) viram *HTTPError 5xx → fallback. Request-bugs (auth,
+// saldo, params inválidos) ficam não-retryable: trocar de provider não resolve
+// (exceto "unknown model", tratado por minimaxShouldFallback → modelo reserva).
+func minimaxAppErr(code int, msg string) error {
+	if code == 0 || code == 200 {
+		return nil
+	}
+	switch code {
+	case 1004, 1008, 2013, 2049: // auth / saldo / params inválidos / key inválida
+		return fmt.Errorf("minimax: app err %d: %s", code, msg)
+	default:
+		return &HTTPError{
+			Status:   http.StatusBadGateway,
+			Body:     fmt.Sprintf("app err %d: %s", code, msg),
+			Provider: "minimax",
+		}
+	}
 }
 
 // stripThinking remove blocos <think>...</think> que modelos reasoning

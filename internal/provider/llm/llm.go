@@ -102,6 +102,8 @@ func BuildFor(cfg config.LLMConfig, provider, model string) (Provider, error) {
 			cfg.OllamaTurbo.Model = model
 		case "openrouter":
 			cfg.OpenRouter.Model = model
+		case "clibridge":
+			cfg.CLIBridge.Model = model
 		}
 	}
 	p, err := build(provider, cfg)
@@ -142,6 +144,8 @@ func BuildForWithKey(cfg config.LLMConfig, provider, model, apiKey, baseURL stri
 		set(&cfg.OllamaTurbo.APIKey, &cfg.OllamaTurbo.Model, &cfg.OllamaTurbo.BaseURL)
 	case "openrouter":
 		set(&cfg.OpenRouter.APIKey, &cfg.OpenRouter.Model, &cfg.OpenRouter.BaseURL)
+	case "clibridge":
+		set(&cfg.CLIBridge.APIKey, &cfg.CLIBridge.Model, &cfg.CLIBridge.BaseURL)
 	default:
 		return nil, fmt.Errorf("llm: provider desconhecido: %s", provider)
 	}
@@ -207,6 +211,11 @@ func build(name string, cfg config.LLMConfig) (Provider, error) {
 			return nil, fmt.Errorf("openrouter: API_KEY ausente")
 		}
 		return NewOpenRouter(cfg.OpenRouter), nil
+	case "clibridge":
+		if cfg.CLIBridge.APIKey == "" || cfg.CLIBridge.BaseURL == "" {
+			return nil, fmt.Errorf("clibridge: CLIBRIDGE_BASE_URL/CLIBRIDGE_API_KEY ausentes")
+		}
+		return NewCLIBridge(cfg.CLIBridge), nil
 	case "":
 		return nil, fmt.Errorf("llm: provider sem nome")
 	default:

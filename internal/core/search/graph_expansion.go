@@ -100,7 +100,7 @@ var graphExpandKindsSQL = "'caused','depends_on','fixes','prevents','mitigates',
 //
 // asOf (time-travel): quando setado, seeds, arestas e pages são filtrados pelo
 // snapshot temporal — igual ao entity-match.
-func graphExpansionSearch(ctx context.Context, tx pgx.Tx, query string, limit int, domain, project string, asOf *time.Time) ([]int64, error) {
+func graphExpansionSearch(ctx context.Context, tx pgx.Tx, query string, limit int, f PageFilter, asOf *time.Time) ([]int64, error) {
 	if query == "" {
 		return nil, nil
 	}
@@ -121,10 +121,8 @@ func graphExpansionSearch(ctx context.Context, tx pgx.Tx, query string, limit in
 	}
 
 	args := []any{query}
-	paramN := 2
 	if asOf != nil {
 		args = append(args, *asOf)
-		paramN = 3
 	}
 
 	// seeds: entidades que casam com a query (trigram/alias), top graphSeedCap.
@@ -192,18 +190,9 @@ func graphExpansionSearch(ctx context.Context, tx pgx.Tx, query string, limit in
 		graphHopDecay, graphMaxDepth, graphExpandKindsSQL, graphMinConfidence, graphHubDegree, edgeValidWalk,
 		edgeValidPages, pageCreatedFilter)
 
-	if domain != "" {
-		args = append(args, domain)
-		sql += fmt.Sprintf(" AND p.domain = $%d", paramN)
-		paramN++
-	}
-	if project != "" {
-		args = append(args, project)
-		sql += fmt.Sprintf(" AND (p.project = $%d OR p.project IS NULL)", paramN)
-		paramN++
-	}
+	sql, args = f.appendSQL(sql, args)
 	args = append(args, limit)
-	sql += fmt.Sprintf(" ORDER BY ep.w DESC, c.position ASC LIMIT $%d", paramN)
+	sql += fmt.Sprintf(" ORDER BY ep.w DESC, c.position ASC LIMIT $%d", len(args))
 
 	rows, err := tx.Query(ctx, strings.TrimSpace(sql), args...)
 	if err != nil {

@@ -72,6 +72,10 @@ type LLMConfig struct {
 	MiniMax     ProviderConfig `envPrefix:"MINIMAX_"`
 	OllamaTurbo ProviderConfig `envPrefix:"OLLAMA_"`     // Ollama Cloud Turbo (ollama.com) — NÃO together.xyz
 	OpenRouter  ProviderConfig `envPrefix:"OPENROUTER_"` // gateway OpenAI-compat (openrouter.ai) — ex: google/gemini-3.5-flash
+	// Ponte de CLIs no host (endpoint /v1/text). MODEL = qual CLI
+	// (codex, claude, agy, grok, cursor); API_KEY = BRIDGE_TOKEN da ponte. Só o operador
+	// liga, por org_model_config (ver llm.CLIBridgeProvider).
+	CLIBridge ProviderConfig `envPrefix:"CLIBRIDGE_"`
 
 	// Extractor dedicado (opcional). O ExtractEntities roda em TODA página
 	// (alto volume) — um modelo barato/rápido (ex: google/gemini-3.1-flash-lite
@@ -86,6 +90,11 @@ type ProviderConfig struct {
 	Model   string        `env:"MODEL"`
 	BaseURL string        `env:"BASE_URL"`
 	Timeout time.Duration `env:"TIMEOUT" envDefault:"60s"`
+
+	// FallbackModel: modelo reserva DO MESMO provider, tentado quando o Model
+	// principal está fora do ar ou foi descontinuado. Hoje só o MiniMax usa
+	// (MINIMAX_FALLBACK_MODEL, default MiniMax-M4; "off" desliga).
+	FallbackModel string `env:"FALLBACK_MODEL"`
 
 	// RateLimitRPS limita requests por segundo no client-side (token bucket).
 	// 0 = sem rate limit. Default por provider abaixo evita 429s em uso normal.
@@ -118,7 +127,7 @@ type RerankConfig struct {
 	Driver string `env:"RERANKER" envDefault:"jina"` // jina | none
 	// Jina rerank hospedado (RERANKER=jina). Usa a key/baseURL do JinaConfig
 	// (embed), passados pela Factory — uma conta Jina serve embed + rerank.
-	JinaModel string `env:"JINA_RERANK_MODEL" envDefault:"jina-reranker-v3"`
+	JinaModel string `env:"JINA_RERANK_MODEL" envDefault:"jina-reranker-v3.5"`
 	// JinaTimeout — timeout HTTP da chamada de rerank ao Jina.
 	JinaTimeout time.Duration `env:"JINA_RERANK_TIMEOUT" envDefault:"30s"`
 	// JinaMaxTokensPerDoc: teto de tokens/doc no rerank (max_tokens_per_doc, 1-8192,

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nexusyn/engine/internal/core/query"
+	"github.com/nexusyn/engine/internal/metering"
 	"github.com/nexusyn/engine/internal/provider/llm"
 	"github.com/nexusyn/engine/internal/tenant"
 )
@@ -39,6 +41,11 @@ func QueryStreamHandler(svc *query.Service, pool *pgxpool.Pool) http.HandlerFunc
 			return
 		}
 
+		userID, metaFilter, ok := parseScope(w, req.ScopeFields)
+		if !ok {
+			return
+		}
+
 		// Quota mensal de queries — ANTES de abrir o SSE (402 ainda é possível).
 		if !checkQueryQuota(w, r, pool, orgID) {
 			return
@@ -56,11 +63,15 @@ func QueryStreamHandler(svc *query.Service, pool *pgxpool.Pool) http.HandlerFunc
 			return
 		}
 
+		started := time.Now()
 		events, err := svc.QueryStream(r.Context(), orgID, query.Options{
 			Question: req.Question,
 			Limit:    req.Limit,
 			Mode:     req.Mode,
 			Domain:   req.Domain,
+			Project:  metering.SanitizeProjectSlug(req.Project),
+			UserID:   userID,
+			Metadata: metaFilter,
 			MultiHop: req.MultiHop,
 		})
 		if err != nil {
@@ -98,7 +109,7 @@ func QueryStreamHandler(svc *query.Service, pool *pgxpool.Pool) http.HandlerFunc
 		// Metering: 1 evento de query (mesma métrica do /v1/query, via=stream).
 		// WithoutCancel: client que desconecta mid-stream mata o r.Context() —
 		// sem isso o registro do ledger se perde (org_usage conta, ledger não).
-		meta := map[string]any{"via": "stream"}
+		meta := map[string]any{"via": "stream", "total_ms": time.Since(started).Milliseconds()}
 		provider, model, latency := "", "", 0
 		if usage != nil {
 			provider, model, latency = usage.LLMProvider, usage.LLMModel, usage.LatencyMs

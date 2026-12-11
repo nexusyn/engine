@@ -7,7 +7,27 @@
 //   - Reranker (Jina rerank) re-ordena top-K final
 package search
 
-import "time"
+import (
+	"os"
+	"time"
+)
+
+// factMode controla como os chunks de fato atômico (metadata kind=fact) entram
+// na busca (env NEXUS_FACT_CHANNEL):
+//   - "index" (default): o fato é só ÍNDICE — quando casa, é trocado pelo trecho
+//     original mais próximo da mesma página (resolveFactParents). O A/B do BEAM
+//     (2026-11-19) mostrou que servir o fato como conteúdo PIORA −10pp: fatos
+//     curtos expulsam os trechos ricos do top-k.
+//   - "content": comportamento antigo (o fato ocupa vaga no resultado) — só A/B.
+//   - "off": fatos invisíveis à busca.
+var factMode = func() string {
+	switch v := os.Getenv("NEXUS_FACT_CHANNEL"); v {
+	case "off", "content":
+		return v
+	default:
+		return "index"
+	}
+}()
 
 // Mode controla quais sinais a query usa.
 type Mode string
@@ -25,6 +45,10 @@ type Options struct {
 	Mode    Mode   // hybrid | vector | fts
 	Domain  string // filtrar por domain (memory|wiki|source|...), opcional
 	Project string // filtrar por projeto na org; "" = todos. Filtrado traz projeto + globais (project IS NULL)
+	UserID  string // filtrar por usuário final; "" = todos. Filtrado traz o usuário + as da org (user_id IS NULL)
+
+	// Metadata filtra por pages.metadata (ver ParseMetaFilter). nil = sem filtro.
+	Metadata *MetaFilter
 
 	// RecencyHalfLifeDays aplica boost exponencial sobre score: chunks mais
 	// novos sobem no ranking conforme exp(-age_days / halfLife). Default 30d
@@ -45,6 +69,12 @@ type Options struct {
 	//   - chunks filtrados por pages.created_at <= asOf
 	// Default nil = sem restrição (state current).
 	AsOf *time.Time
+}
+
+// filter devolve o filtro de página aplicado em todos os canais.
+func (o Options) filter() PageFilter {
+	return PageFilter{Domain: o.Domain, Project: o.Project, UserID: o.UserID, Metadata: o.Metadata,
+		ExcludeFacts: factMode == "off"}
 }
 
 // Defaults preenche valores não-setados.
@@ -70,6 +100,7 @@ type Result struct {
 	PageSlug  string  `json:"page_slug"`
 	Domain    string  `json:"domain"`
 	Project   string  `json:"project,omitempty"` // "" = global
+	UserID    string  `json:"user_id,omitempty"` // "" = da org
 	Score     float64 `json:"score"`             // score final (RRF ou raw)
 	Source    string  `json:"source"`            // "vector" | "fts" | "hybrid"
 }

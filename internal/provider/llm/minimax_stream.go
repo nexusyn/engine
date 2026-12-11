@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -26,6 +27,16 @@ import (
 // O chunk final do MiniMax repete a mensagem inteira em choices[0].message —
 // só delta.content é emitido, senão a resposta duplicaria.
 func (m *MiniMaxProvider) Stream(ctx context.Context, prompt Prompt) (<-chan StreamChunk, error) {
+	ch, err := m.streamWith(ctx, prompt, m.model)
+	if err == nil || m.fallbackModel == "" || !minimaxShouldFallback(err) || ctx.Err() != nil {
+		return ch, err
+	}
+	slog.Warn("minimax stream: modelo principal falhou no setup, usando reserva",
+		"model", m.model, "fallback", m.fallbackModel, "err", err)
+	return m.streamWith(ctx, prompt, m.fallbackModel)
+}
+
+func (m *MiniMaxProvider) streamWith(ctx context.Context, prompt Prompt, model string) (<-chan StreamChunk, error) {
 	if m.apiKey == "" {
 		return nil, errors.New("minimax stream: API key não configurada")
 	}
@@ -42,7 +53,7 @@ func (m *MiniMaxProvider) Stream(ctx context.Context, prompt Prompt) (<-chan Str
 
 	effort, maxOut := minimaxReasoningAndTokens(prompt)
 	body := minimaxRequest{
-		Model:           m.model,
+		Model:           model,
 		Messages:        messages,
 		MaxTokens:       maxOut,
 		Temperature:     prompt.Temperature,
@@ -78,8 +89,27 @@ func (m *MiniMaxProvider) Stream(ctx context.Context, prompt Prompt) (<-chan Str
 		return nil, &HTTPError{Status: resp.StatusCode, Body: msg, Provider: "minimax"}
 	}
 
+	// Erro de aplicação (ex: unknown model 2013) volta como JSON comum com
+	// HTTP 200, não como SSE: detectar já no setup pra permitir o fallback.
+	if ct := resp.Header.Get("Content-Type"); ct != "" && !strings.Contains(ct, "event-stream") {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		var br struct {
+			BaseResp struct {
+				StatusCode int    `json:"status_code"`
+				StatusMsg  string `json:"status_msg"`
+			} `json:"base_resp"`
+		}
+		if json.Unmarshal(b, &br) == nil {
+			if err := minimaxAppErr(br.BaseResp.StatusCode, br.BaseResp.StatusMsg); err != nil {
+				return nil, err
+			}
+		}
+		return nil, &HTTPError{Status: http.StatusBadGateway, Body: "stream: resposta não-SSE inesperada", Provider: "minimax"}
+	}
+
 	out := make(chan StreamChunk, 16)
-	go minimaxReadSSE(ctx, resp.Body, out, m.Name(), m.model, start)
+	go minimaxReadSSE(ctx, resp.Body, out, m.Name(), model, start)
 	return out, nil
 }
 

@@ -282,7 +282,8 @@ func ctxClampRecent(raw string) int {
 }
 
 // fetchContextRecent busca as últimas N memórias do projeto (exclui guidelines —
-// são regras estáveis, não "mudanças"). Filtro estrito de project, ordenado por
+// são regras estáveis, não "mudanças" — e memórias de usuário final, que não são
+// contexto da org). Filtro estrito de project, ordenado por
 // recência. Backing da seção "Últimas mudanças".
 func fetchContextRecent(ctx context.Context, pool *pgxpool.Pool, orgID int64, project string, limit int) ([]contextRecentItem, error) {
 	out := []contextRecentItem{}
@@ -293,7 +294,7 @@ func fetchContextRecent(ctx context.Context, pool *pgxpool.Pool, orgID int64, pr
 		rows, e := tx.Query(ctx, fmt.Sprintf(
 			`SELECT id, title, domain, created_at
 			 FROM pages
-			 WHERE %s AND domain <> 'guideline'
+			 WHERE %s AND domain <> 'guideline' AND user_id IS NULL
 			 ORDER BY created_at DESC
 			 LIMIT $%d`, where, len(args)+1), listArgs...)
 		if e != nil {

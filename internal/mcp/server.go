@@ -26,8 +26,9 @@ import (
 	domains "github.com/nexusyn/engine/internal/core/domain"
 	"github.com/nexusyn/engine/internal/core/graph"
 	"github.com/nexusyn/engine/internal/core/guideline"
-	"github.com/nexusyn/engine/internal/core/ingest"
+	"github.com/nexusyn/engine/internal/core/memver"
 	"github.com/nexusyn/engine/internal/core/query"
+	"github.com/nexusyn/engine/internal/core/redact"
 	"github.com/nexusyn/engine/internal/job"
 	"github.com/nexusyn/engine/internal/metering"
 	"github.com/nexusyn/engine/internal/tenant"
@@ -42,11 +43,14 @@ type Deps struct {
 }
 
 type addMemoryIn struct {
-	Content string `json:"content" jsonschema:"texto da memória a salvar (fato, preferência, decisão, lição)"`
-	Title   string `json:"title,omitempty" jsonschema:"título curto opcional"`
-	Domain  string `json:"domain,omitempty" jsonschema:"opcional, default 'memory'. Só ENTRADA: 'memory' (observação bruta — quase sempre esta), 'knowledge' (referência curada), 'guideline' (padrão obrigatório) ou 'skill' (catálogo de skill no formato SKILL.md). NÃO use wiki/lesson/decision/error nem domínios próprios: esses são DERIVADOS automaticamente das memórias pelo compile; qualquer valor fora da lista vira 'memory'."`
-	Agent   string `json:"agent,omitempty" jsonschema:"slug da IA que está salvando (ex: claude, cursor, gemini) — agrupa a memória por agente"`
-	Project string `json:"project,omitempty" jsonschema:"slug do projeto (ex: nexusyn, reachyn) — segmenta a memória por projeto dentro da org; vazio = global/geral"`
+	Content    string  `json:"content" jsonschema:"texto da memória a salvar (fato, preferência, decisão, lição)"`
+	Title      string  `json:"title,omitempty" jsonschema:"título curto opcional"`
+	Domain     string  `json:"domain,omitempty" jsonschema:"opcional, default 'memory'. Só ENTRADA: 'memory' (observação bruta — quase sempre esta), 'knowledge' (referência curada), 'guideline' (padrão obrigatório) ou 'skill' (catálogo de skill no formato SKILL.md). NÃO use wiki/lesson/decision/error nem domínios próprios: esses são DERIVADOS automaticamente das memórias pelo compile; qualquer valor fora da lista vira 'memory'."`
+	Agent      string  `json:"agent,omitempty" jsonschema:"slug da IA que está salvando (ex: claude, cursor, gemini) — agrupa a memória por agente"`
+	Project    string  `json:"project,omitempty" jsonschema:"slug do projeto (ex: nexusyn, reachyn) — segmenta a memória por projeto dentro da org; vazio = global/geral"`
+	UserID     string  `json:"user_id,omitempty" jsonschema:"opcional: id do usuário final dono da memória (quando um app atende vários usuários); vazio = memória da org, vista por todos"`
+	Topic      string  `json:"topic,omitempty" jsonschema:"opcional: chave do ASSUNTO de estado que muda com o tempo (ex: reachyn/prod, nexusyn/prod, cliente-x/plano). A memória nova com o mesmo topic (no mesmo projeto) SUBSTITUI a anterior sozinha — a antiga sai da busca e fica no histórico. Use sempre que gravar um 'estado vigente'. Minúsculas, números e / _ . -"`
+	Supersedes []int64 `json:"supersedes,omitempty" jsonschema:"opcional: ids de memórias que esta SUBSTITUI (você achou via search_memory e elas ficaram desatualizadas). Elas saem da busca, ficam no histórico e apontam para a nova. Máx. 20"`
 }
 
 // normalizeInputDomain protege o pipeline: vazio ou domínio fora da lista de
@@ -256,17 +260,20 @@ type addMemoryOut struct {
 }
 
 type searchIn struct {
-	Query   string `json:"query" jsonschema:"o que recuperar da memória do usuário"`
-	Limit   int    `json:"limit,omitempty" jsonschema:"nº de fontes a considerar (default 20, máx 100)"`
-	Project string `json:"project,omitempty" jsonschema:"filtra a busca por projeto (traz o projeto + as memórias globais sem projeto); vazio = busca em tudo"`
+	Query          string `json:"query" jsonschema:"o que recuperar da memória do usuário"`
+	Limit          int    `json:"limit,omitempty" jsonschema:"nº de fontes a considerar (default 20, máx 100)"`
+	Project        string `json:"project,omitempty" jsonschema:"filtra a busca por projeto (traz o projeto + as memórias globais sem projeto); vazio = busca em tudo"`
+	UserID         string `json:"user_id,omitempty" jsonschema:"opcional: busca como o usuário final informado (traz as memórias dele + as da org, nunca as de outro usuário); vazio = busca em tudo"`
+	IncludeHistory bool   `json:"include_history,omitempty" jsonschema:"opcional: também procura nas memórias já SUBSTITUÍDAS ou apagadas (vêm em 'history', separadas das vigentes). Use para 'como era antes?' / 'quando mudou?'"`
 }
 
 type sourceRef struct {
-	ID      int64  `json:"id"`
-	Title   string `json:"title"`
-	Domain  string `json:"domain,omitempty"`
-	Project string `json:"project,omitempty"` // "" = global
-	Snippet string `json:"snippet,omitempty"` // trecho cru do chunk top da fonte — preserva o fato exato que a answer pode destilar/omitir
+	ID       int64   `json:"id"`
+	Title    string  `json:"title"`
+	Domain   string  `json:"domain,omitempty"`
+	Project  string  `json:"project,omitempty"`  // "" = global
+	Snippet  string  `json:"snippet,omitempty"`  // trecho cru do chunk top da fonte — preserva o fato exato que a answer pode destilar/omitir
+	Replaces []int64 `json:"replaces,omitempty"` // memórias antigas que esta substituiu (memory_history mostra)
 }
 
 // guidelineItem é uma guideline (padrão obrigatório) da org — memória de domain="guideline".
@@ -279,6 +286,9 @@ type searchOut struct {
 	Guideline []guidelineItem `json:"guideline,omitempty"`
 	Answer    string          `json:"answer"`
 	Sources   []sourceRef     `json:"sources,omitempty"`
+	// History: só com include_history — memórias fora de vigência que casaram
+	// (NÃO são o estado atual; superseded_by aponta a sucessora).
+	History []memver.ClosedHit `json:"history,omitempty"`
 }
 
 type getGuidelineIn struct{}
@@ -325,12 +335,23 @@ type updateMemoryIn struct {
 	Content string `json:"content" jsonschema:"novo conteúdo markdown completo (substitui o anterior)"`
 	Title   string `json:"title,omitempty" jsonschema:"novo título (opcional; mantém o atual se vazio)"`
 	Project string `json:"project,omitempty" jsonschema:"reatribui o projeto (slug: nexusyn, reachyn…); vazio = mantém o projeto atual"`
+	Topic   string `json:"topic,omitempty" jsonschema:"opcional: define a chave de assunto (ex: reachyn/prod); vazio = mantém"`
 }
 
 type updateMemoryOut struct {
-	ID     int64  `json:"id"`
-	Status string `json:"status"`
-	Chunks int    `json:"chunks"`
+	ID      int64  `json:"id"`
+	Status  string `json:"status"`
+	Chunks  int    `json:"chunks"`
+	Version int    `json:"version_saved,omitempty"` // nº da versão anterior guardada (memory_history)
+}
+
+type memoryHistoryIn struct {
+	ID int64 `json:"id" jsonschema:"id da memória (vigente ou já substituída/apagada)"`
+}
+
+type restoreMemoryIn struct {
+	ID      int64 `json:"id" jsonschema:"id da memória"`
+	Version int   `json:"version,omitempty" jsonschema:"opcional: nº da versão (memory_history) para voltar o conteúdo; vazio/0 = reabrir a memória substituída/apagada"`
 }
 
 type deleteMemoryIn struct {
@@ -359,12 +380,12 @@ func newServer(d Deps) *mcpsdk.Server {
 		Title:   "NEXUS Memory",
 		Version: d.Version,
 	}, &mcpsdk.ServerOptions{
-		Instructions: "Nexusyn é a memória persistente CANÔNICA do usuário — compartilhada entre sessões, agentes (Claude/Cursor/Codex/…) e máquinas, e visível no dashboard. Quando o usuário pedir para lembrar, salvar, registrar ou vincular algo entre sessões (ex.: \"lembre disso\", \"salve na memória\", \"vincule este projeto ao Jira X\"), salve AQUI com add_memory — mesmo que o seu host tenha memória local própria (Claude Code auto-memory, Cursor memories): a local não é compartilhada entre agentes nem aparece no dashboard do usuário. Use search_memory no início de tarefas que possam depender de contexto anterior; corrija memória errada com update_memory/delete_memory em vez de empilhar outra.",
+		Instructions: "Nexusyn é a memória persistente CANÔNICA do usuário — compartilhada entre sessões, agentes (Claude/Cursor/Codex/…) e máquinas, e visível no dashboard. Quando o usuário pedir para lembrar, salvar, registrar ou vincular algo entre sessões (ex.: \"lembre disso\", \"salve na memória\", \"vincule este projeto ao Jira X\"), salve AQUI com add_memory — mesmo que o seu host tenha memória local própria (Claude Code auto-memory, Cursor memories): a local não é compartilhada entre agentes nem aparece no dashboard do usuário. Use search_memory no início de tarefas que possam depender de contexto anterior; corrija memória errada com update_memory/delete_memory em vez de empilhar outra. Ao gravar um estado que substitui outro, use add_memory com topic (mesmo assunto = substitui sozinho) ou supersedes (ids que ficaram velhos): a antiga sai da busca mas fica no histórico (memory_history / restore_memory).",
 	})
 
 	mcpsdk.AddTool(s, &mcpsdk.Tool{
 		Name:        "add_memory",
-		Description: "Salva uma memória durável no NEXUS (fato, preferência, decisão, lição). Use quando o usuário compartilhar algo que vale lembrar entre sessões.",
+		Description: "Salva uma memória durável no NEXUS (fato, preferência, decisão, lição). Use quando o usuário compartilhar algo que vale lembrar entre sessões. Para ESTADO que muda (deploy em produção, versão, status, plano atual), passe topic (ex: reachyn/prod): a memória anterior do mesmo topic sai da busca e fica no histórico. Se a busca mostrou memórias que esta torna desatualizadas, passe os ids em supersedes.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in addMemoryIn) (*mcpsdk.CallToolResult, addMemoryOut, error) {
 		orgID, err := tenant.OrgIDFromContext(ctx)
 		if err != nil {
@@ -412,6 +433,18 @@ func newServer(d Deps) *mcpsdk.Server {
 				return nil, addMemoryOut{}, fmt.Errorf("storage limit reached for your plan — upgrade to add more memories")
 			}
 		}
+		userID, uerr := metering.NormalizeUserID(in.UserID)
+		if uerr != nil {
+			return nil, addMemoryOut{}, uerr
+		}
+		topic, terr := memver.NormalizeTopic(in.Topic)
+		if terr != nil {
+			return nil, addMemoryOut{}, terr
+		}
+		supersedes, serr := memver.NormalizeSupersedes(in.Supersedes)
+		if serr != nil {
+			return nil, addMemoryOut{}, serr
+		}
 		// Resolve a IA fonte (find-or-create) → amarra a memória ao agent.
 		var agentID int64
 		if in.Agent != "" && d.Pool != nil {
@@ -424,6 +457,9 @@ func newServer(d Deps) *mcpsdk.Server {
 			Content:        in.Content,
 			Domain:         domain,
 			Project:        metering.SanitizeProjectSlug(in.Project),
+			UserID:         userID,
+			Topic:          topic,
+			Supersedes:     supersedes,
 		}, &river.InsertOpts{})
 		if err != nil {
 			return nil, addMemoryOut{}, fmt.Errorf("enqueue: %w", err)
@@ -457,6 +493,10 @@ func newServer(d Deps) *mcpsdk.Server {
 		if strings.TrimSpace(in.Query) == "" {
 			return nil, searchOut{}, fmt.Errorf("query é obrigatória")
 		}
+		userID, uerr := metering.NormalizeUserID(in.UserID)
+		if uerr != nil {
+			return nil, searchOut{}, uerr
+		}
 		// Quota mensal de queries — MCP passa pelo mesmo contador do HTTP.
 		if d.Pool != nil {
 			if q := metering.CheckAndIncrQuery(ctx, d.Pool, orgID, metering.Enforced()); !q.Allowed {
@@ -466,11 +506,13 @@ func newServer(d Deps) *mcpsdk.Server {
 			}
 		}
 		limit := clampSearchLimit(in.Limit)
+		started := time.Now()
 		resp, err := d.QuerySvc.Query(ctx, orgID, query.Options{
 			Question: in.Query,
 			Limit:    limit,
 			Mode:     "hybrid",
 			Project:  metering.SanitizeProjectSlug(in.Project),
+			UserID:   userID,
 		})
 		if err != nil {
 			return nil, searchOut{}, fmt.Errorf("query: %w", err)
@@ -490,7 +532,7 @@ func newServer(d Deps) *mcpsdk.Server {
 		// Metering: search_memory não metrificava (uso MCP cego no relatório).
 		if d.Pool != nil {
 			metering.Record(ctx, d.Pool, orgID, 0, "query", resp.Usage.LLMProvider, resp.Usage.LLMModel,
-				resp.Usage.LatencyMs, map[string]any{"via": "mcp"})
+				resp.Usage.LatencyMs, map[string]any{"via": "mcp", "total_ms": time.Since(started).Milliseconds()})
 			// Auditoria de LEITURA: registra o que foi buscado + ids retornados, para
 			// forense de exfiltração (metering só conta, não diz o quê). Query truncada
 			// pra limitar PII/tamanho no log. (Pode desligar via MCP_AUDIT_SEARCH=false.)
@@ -512,7 +554,27 @@ func newServer(d Deps) *mcpsdk.Server {
 			}
 		}
 		dir, _ := fetchGuideline(ctx, d.Pool, orgID) // fixa a guideline no topo (best-effort)
-		return nil, searchOut{Guideline: dir, Answer: resp.Answer, Sources: srcs}, nil
+		// Memória sempre atualizada: anota o que cada fonte substituiu e, se pedido,
+		// procura no histórico. Falha aqui nunca derruba a busca (best-effort).
+		var hist []memver.ClosedHit
+		if d.Pool != nil {
+			ids := make([]int64, 0, len(srcs))
+			for _, sr := range srcs {
+				ids = append(ids, sr.ID)
+			}
+			_ = tenant.RunWithTenantReadOnly(ctx, d.Pool, orgID, func(tx pgx.Tx) error {
+				if rep, e := memver.ReplacesOf(ctx, tx, orgID, ids); e == nil {
+					for i := range srcs {
+						srcs[i].Replaces = rep[srcs[i].ID]
+					}
+				}
+				if in.IncludeHistory {
+					hist, _ = memver.SearchClosed(ctx, tx, orgID, in.Query, metering.SanitizeProjectSlug(in.Project), userID, 10)
+				}
+				return nil
+			})
+		}
+		return nil, searchOut{Guideline: dir, Answer: resp.Answer, Sources: srcs, History: hist}, nil
 	})
 
 	// get_guideline: retorna as guidelinees vigentes da org de forma DETERMINÍSTICA
@@ -537,7 +599,7 @@ func newServer(d Deps) *mcpsdk.Server {
 	// em vez de empilhar outra contradizendo. Pegue o id via search_memory.
 	mcpsdk.AddTool(s, &mcpsdk.Tool{
 		Name:        "update_memory",
-		Description: "Edita uma memória existente IN-PLACE (substitui o conteúdo e re-embeda, então a busca passa a refletir). Use pra CORRIGIR memória desatualizada em vez de adicionar outra contradizendo. Também reatribui o projeto (campo project; vazio mantém o atual). Obtenha o id via search_memory.",
+		Description: "Edita uma memória existente (substitui o conteúdo e re-embeda, então a busca passa a refletir). A versão anterior é GUARDADA (veja memory_history; volte com restore_memory) e o id não muda. Use pra CORRIGIR memória desatualizada em vez de adicionar outra contradizendo. Também reatribui o projeto (campo project; vazio mantém o atual). Obtenha o id via search_memory.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in updateMemoryIn) (*mcpsdk.CallToolResult, updateMemoryOut, error) {
 		orgID, err := tenant.OrgIDFromContext(ctx)
 		if err != nil {
@@ -561,57 +623,45 @@ func newServer(d Deps) *mcpsdk.Server {
 		if len(in.Content) > maxMemoryBytes {
 			return nil, updateMemoryOut{}, fmt.Errorf("content excede o limite de %d KB", maxMemoryBytes/1024)
 		}
-		chunks := ingest.ChunkText(in.Content, ingest.DefaultChunkConfig())
-		found := false
+		// Mesma máscara de segredos da ingestão (job/ingest_job.go): o update grava o conteúdo
+		// direto em pages/chunks, e sem isto um segredo colado numa ATUALIZAÇÃO entrava em
+		// texto claro e virava chunk recuperável — a brecha que o redact existe para fechar.
+		in.Content, _ = redact.Redact(in.Content)
+		var topicPtr *string
+		if strings.TrimSpace(in.Topic) != "" {
+			t, terr := memver.NormalizeTopic(in.Topic)
+			if terr != nil {
+				return nil, updateMemoryOut{}, terr
+			}
+			topicPtr = &t
+		}
+		// Versionada: a versão atual vai para page_revisions antes de sobrescrever
+		// (memory_history mostra, restore_memory volta). O id não muda.
+		var res memver.UpdateResult
 		err = tenant.RunWithTenant(ctx, d.Pool, orgID, func(tx pgx.Tx) error {
-			// Lê o estado atual ANTES de sobrescrever: para guardar o conteúdo
-			// anterior no audit (update é in-place, então o snapshot no events é o
-			// que torna a operação recuperável).
-			var prevDomain, prevTitle, prevContent, prevProject string
-			e := tx.QueryRow(ctx,
-				`SELECT domain, title, content, COALESCE(project, '') FROM pages
-				 WHERE id = $1 AND organization_id = $2 AND valid_to IS NULL`,
-				in.ID, orgID).Scan(&prevDomain, &prevTitle, &prevContent, &prevProject)
-			if errors.Is(e, pgx.ErrNoRows) {
-				return nil // found=false → 404 amigável
-			}
-			if e != nil {
+			var e error
+			res, e = memver.Update(ctx, tx, memver.UpdateInput{
+				OrgID: orgID, PageID: in.ID, Title: in.Title, Content: in.Content,
+				Project: metering.SanitizeProjectSlug(in.Project), Topic: topicPtr,
+			})
+			if e != nil || !res.Found {
 				return e
 			}
-			if _, e := tx.Exec(ctx,
-				`UPDATE pages SET content = $2, title = COALESCE(NULLIF($3, ''), title),
-				        project = COALESCE(NULLIF($5, ''), project)
-				 WHERE id = $1 AND organization_id = $4 AND valid_to IS NULL`,
-				in.ID, in.Content, in.Title, orgID, metering.SanitizeProjectSlug(in.Project)); e != nil {
-				return e
-			}
-			found = true
-			if _, e := tx.Exec(ctx, `DELETE FROM chunks WHERE page_id = $1 AND organization_id = $2`, in.ID, orgID); e != nil {
-				return e
-			}
-			for _, c := range chunks {
-				if _, e := tx.Exec(ctx,
-					`INSERT INTO chunks (organization_id, page_id, position, content) VALUES ($1, $2, $3, $4)`,
-					orgID, in.ID, c.Position, c.Content); e != nil {
-					return e
-				}
-			}
-			auditEvent(ctx, tx, orgID, 0, auditKind(prevDomain, "updated"), map[string]any{
-				"via": "mcp", "page_id": in.ID, "domain": prevDomain,
-				"prev_title": prevTitle, "prev_content": prevContent, "prev_project": prevProject,
+			auditEvent(ctx, tx, orgID, 0, auditKind(res.Prev.Domain, "updated"), map[string]any{
+				"via": "mcp", "page_id": in.ID, "domain": res.Prev.Domain, "version_saved": res.Version,
+				"prev_title": res.Prev.Title, "prev_project": res.Prev.Project,
 			})
 			return nil
 		})
 		if err != nil {
 			return nil, updateMemoryOut{}, fmt.Errorf("update: %w", err)
 		}
-		if !found {
+		if !res.Found {
 			return nil, updateMemoryOut{}, fmt.Errorf("memória %d não encontrada", in.ID)
 		}
-		if d.Insert != nil {
-			_ = job.EnqueueEmbedBatch(ctx, d.Insert, 1*time.Second)
-		}
-		return nil, updateMemoryOut{ID: in.ID, Status: "updated", Chunks: len(chunks)}, nil
+		job.EnqueueAfterChange(ctx, d.Insert, orgID, in.ID)
+		job.EnqueueRefreshDerived(ctx, d.Insert, orgID, in.ID)
+		return nil, updateMemoryOut{ID: in.ID, Status: "updated", Chunks: res.Chunks, Version: res.Version}, nil
 	})
 
 	// delete_memory: soft-delete bi-temporal (valid_to=now()) + remove chunks do
@@ -656,17 +706,8 @@ func newServer(d Deps) *mcpsdk.Server {
 			if e != nil {
 				return e
 			}
-			ct, e := tx.Exec(ctx,
-				`UPDATE pages SET valid_to = now() WHERE id = $1 AND organization_id = $2 AND valid_to IS NULL`,
-				in.ID, orgID)
-			if e != nil {
-				return e
-			}
-			if ct.RowsAffected() == 0 {
-				return nil
-			}
-			found = true
-			if _, e := tx.Exec(ctx, `DELETE FROM chunks WHERE page_id = $1 AND organization_id = $2`, in.ID, orgID); e != nil {
+			// Soft-delete: fecha, tira do recall e invalida as arestas do grafo.
+			if found, e = memver.Close(ctx, tx, orgID, in.ID, 0, memver.ReasonDelete); e != nil || !found {
 				return e
 			}
 			auditEvent(ctx, tx, orgID, 0, auditKind(prevDomain, "deleted"), map[string]any{
@@ -680,7 +721,80 @@ func newServer(d Deps) *mcpsdk.Server {
 		if !found {
 			return nil, deleteMemoryOut{}, fmt.Errorf("memória %d não encontrada", in.ID)
 		}
+		job.EnqueueRefreshDerived(ctx, d.Insert, orgID, in.ID)
 		return nil, deleteMemoryOut{ID: in.ID, Status: "deleted"}, nil
+	})
+
+	// memory_history: versões guardadas + cadeia de substituição de uma memória.
+	mcpsdk.AddTool(s, &mcpsdk.Tool{
+		Name:        "memory_history",
+		Description: "Mostra o passado de uma memória: versões anteriores (cada update_memory guarda a versão antiga), quais memórias ela substituiu e, se ela foi substituída, qual é a vigente agora (current_id). Use quando a busca indicar 'replaces' ou para saber o que mudou e quando.",
+	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in memoryHistoryIn) (*mcpsdk.CallToolResult, memver.History, error) {
+		orgID, err := tenant.OrgIDFromContext(ctx)
+		if err != nil {
+			return nil, memver.History{}, fmt.Errorf("sem tenant no contexto (token ausente/inválido)")
+		}
+		if orgSuspended(ctx, d.Pool, orgID) {
+			return nil, memver.History{}, fmt.Errorf("organização suspensa — regularize o billing pra continuar")
+		}
+		if !allowRead(ctx) {
+			return nil, memver.History{}, fmt.Errorf("rate limit de leitura atingido — tente novamente em instantes")
+		}
+		if in.ID <= 0 {
+			return nil, memver.History{}, fmt.Errorf("id é obrigatório")
+		}
+		var h memver.History
+		err = tenant.RunWithTenantReadOnly(ctx, d.Pool, orgID, func(tx pgx.Tx) error {
+			var e error
+			h, e = memver.GetHistory(ctx, tx, orgID, in.ID)
+			return e
+		})
+		if errors.Is(err, memver.ErrNotFound) {
+			return nil, memver.History{}, fmt.Errorf("memória %d não encontrada", in.ID)
+		}
+		if err != nil {
+			return nil, memver.History{}, fmt.Errorf("history: %w", err)
+		}
+		return nil, h, nil
+	})
+
+	// restore_memory: desfaz uma substituição/exclusão ou volta uma versão.
+	mcpsdk.AddTool(s, &mcpsdk.Tool{
+		Name:        "restore_memory",
+		Description: "Desfaz: sem version, reabre uma memória que foi substituída ou apagada (volta para a busca). Com version (de memory_history), volta o conteúdo da memória vigente para aquela versão — a versão atual é guardada antes, nada se perde.",
+	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in restoreMemoryIn) (*mcpsdk.CallToolResult, updateMemoryOut, error) {
+		orgID, err := tenant.OrgIDFromContext(ctx)
+		if err != nil {
+			return nil, updateMemoryOut{}, fmt.Errorf("sem tenant no contexto (token ausente/inválido)")
+		}
+		if orgSuspended(ctx, d.Pool, orgID) {
+			return nil, updateMemoryOut{}, fmt.Errorf("organização suspensa — regularize o billing pra continuar")
+		}
+		if !hasWrite(ctx) {
+			return nil, updateMemoryOut{}, fmt.Errorf("token sem permissão de escrita (ability 'write' ausente)")
+		}
+		if !allowMutation(ctx) {
+			return nil, updateMemoryOut{}, fmt.Errorf("rate limit de mutação atingido — tente novamente em instantes")
+		}
+		if in.ID <= 0 || in.Version < 0 {
+			return nil, updateMemoryOut{}, fmt.Errorf("id é obrigatório (version ≥ 0)")
+		}
+		err = tenant.RunWithTenant(ctx, d.Pool, orgID, func(tx pgx.Tx) error {
+			if _, e := memver.Restore(ctx, tx, orgID, in.ID, 0, in.Version); e != nil {
+				return e
+			}
+			auditEvent(ctx, tx, orgID, 0, "memory.restored", map[string]any{"via": "mcp", "page_id": in.ID, "version": in.Version})
+			return nil
+		})
+		if errors.Is(err, memver.ErrNotFound) {
+			return nil, updateMemoryOut{}, fmt.Errorf("nada a restaurar: memória %d (versão %d) não encontrada ou já vigente", in.ID, in.Version)
+		}
+		if err != nil {
+			return nil, updateMemoryOut{}, fmt.Errorf("restore: %w", err)
+		}
+		job.EnqueueAfterChange(ctx, d.Insert, orgID, in.ID)
+		job.EnqueueRefreshDerived(ctx, d.Insert, orgID, in.ID)
+		return nil, updateMemoryOut{ID: in.ID, Status: "restored"}, nil
 	})
 
 	// get_related: explora o knowledge graph (Fase 3 GraphRAG). Resolve a entidade

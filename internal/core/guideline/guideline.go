@@ -42,7 +42,8 @@ func FetchScoped(ctx context.Context, pool *pgxpool.Pool, orgID int64, project s
 	var items []Item
 	err := tenant.RunWithTenantReadOnly(ctx, pool, orgID, func(tx pgx.Tx) error {
 		query := `SELECT id, title, content FROM pages
-			 WHERE organization_id = $1 AND domain = 'guideline' AND valid_to IS NULL`
+			 WHERE organization_id = $1 AND domain = 'guideline' AND valid_to IS NULL
+			   AND user_id IS NULL` // guideline é regra da ORG: a de um usuário final não vale para todos
 		args := []any{orgID}
 		if project != "" {
 			query += ` AND (project IS NULL OR project = '' OR project = $2)`

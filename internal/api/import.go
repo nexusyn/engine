@@ -24,6 +24,7 @@ type importPage struct {
 	Content string `json:"content"`
 	Domain  string `json:"domain,omitempty"`
 	Project string `json:"project,omitempty"`
+	UserID  string `json:"user_id,omitempty"`
 	Agent   string `json:"agent,omitempty"`
 	// CreatedAt preserva a cronologia original (round-trip fiel). Ausente = now().
 	CreatedAt *time.Time `json:"created_at,omitempty"`
@@ -125,7 +126,15 @@ func ImportHandler(pool *pgxpool.Pool) http.HandlerFunc {
 				reasons["derived_domain"]++
 				continue
 			}
+			uid, uerr := metering.NormalizeUserID(p.UserID)
+			if uerr != nil {
+				// user_id inválido: pula em vez de importar como memória da org
+				// (isso tornaria uma memória privada visível a todos os usuários).
+				reasons["invalid_user_id"]++
+				continue
+			}
 			p.Domain = d
+			p.UserID = uid
 			valid = append(valid, p)
 		}
 
@@ -177,6 +186,7 @@ func ImportHandler(pool *pgxpool.Pool) http.HandlerFunc {
 				Content:        p.Content,
 				Domain:         p.Domain,
 				Project:        metering.SanitizeProjectSlug(p.Project),
+				UserID:         p.UserID,
 				CreatedAt:      p.CreatedAt,
 			}, &river.InsertOpts{})
 			if ierr != nil {

@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
+	"github.com/nexusyn/engine/internal/config"
 	"github.com/nexusyn/engine/internal/core/entities"
+	"github.com/nexusyn/engine/internal/orgconfig"
 	"github.com/nexusyn/engine/internal/provider/llm"
 	"github.com/nexusyn/engine/internal/tenant"
 )
@@ -58,6 +61,12 @@ type ExtractEntitiesWorker struct {
 	pool     *pgxpool.Pool
 	llm      llm.Provider
 	resolver extractResolver // opcional — resolve o extractor ao vivo
+
+	// Override de extração por org (org_model_config stage=extraction). nil = desligado.
+	// Com override, o provider da org vai primeiro e o extractor normal fica de reserva.
+	orgLLMCfg *config.LLMConfig
+	orgMu     sync.Mutex
+	orgProv   map[string]llm.Provider // cache por "provider/model"
 }
 
 // extractor devolve o LLM corrente: resolver (config global) > .env.
@@ -68,6 +77,51 @@ func (w *ExtractEntitiesWorker) extractor(ctx context.Context) llm.Provider {
 		}
 	}
 	return w.llm
+}
+
+// extractorFor devolve o extractor da org: org_model_config (stage=extraction), com o
+// extractor normal de reserva; sem override (ou com falha ao montar), o extractor normal.
+//
+// Até 2026-12-09 a linha "extraction" de org_model_config era gravada mas não era lida
+// por ninguém: só a geração (query) respeitava o override por org.
+func (w *ExtractEntitiesWorker) extractorFor(ctx context.Context, orgID int64) llm.Provider {
+	base := w.extractor(ctx)
+	if w.orgLLMCfg == nil || w.pool == nil {
+		return base
+	}
+	choices, err := orgconfig.Load(ctx, w.pool, orgID)
+	if err != nil {
+		slog.Debug("extract_entities: orgconfig load falhou, usando extractor padrão", "err", err, "org_id", orgID)
+		return base
+	}
+	var provider, model string
+	for _, c := range choices {
+		if c.Stage == string(orgconfig.StageExtraction) {
+			provider, model = c.Provider, c.Model
+			break
+		}
+	}
+	if provider == "" {
+		return base
+	}
+	key := provider + "/" + model
+	w.orgMu.Lock()
+	p, ok := w.orgProv[key]
+	if !ok {
+		var berr error
+		p, berr = llm.BuildFor(*w.orgLLMCfg, provider, model)
+		if berr != nil {
+			slog.Warn("extract_entities: override da org indisponível, usando extractor padrão",
+				"org_id", orgID, "provider", provider, "model", model, "err", berr)
+			p = nil
+		}
+		w.orgProv[key] = p // cacheia também a falha: não tenta montar a cada job
+	}
+	w.orgMu.Unlock()
+	if p == nil {
+		return base
+	}
+	return llm.NewRouter(p, base)
 }
 
 // Timeout override do default River (1min). Extract de entities pode demorar
@@ -81,6 +135,12 @@ func NewExtractEntitiesWorker(pool *pgxpool.Pool, p llm.Provider, resolver extra
 	return &ExtractEntitiesWorker{pool: pool, llm: p, resolver: resolver}
 }
 
+// EnableOrgModels liga o override de extração por org (org_model_config).
+func (w *ExtractEntitiesWorker) EnableOrgModels(cfg config.LLMConfig) {
+	w.orgLLMCfg = &cfg
+	w.orgProv = make(map[string]llm.Provider)
+}
+
 // RegisterExtractEntitiesWorker é chamado pelo wiring SE llm provider disponível.
 // Sem LLM, ExtractEntitiesJob não pode rodar — pula registro pra que jobs
 // enfileirados fiquem em retryable até worker certo aparecer (ou nunca).
@@ -89,6 +149,17 @@ func RegisterExtractEntitiesWorker(workers *river.Workers, pool *pgxpool.Pool, p
 		return errors.New("ExtractEntitiesWorker: llm provider nil — não registrado")
 	}
 	return river.AddWorkerSafely(workers, NewExtractEntitiesWorker(pool, p, resolver))
+}
+
+// RegisterExtractEntitiesWorkerWithOrgModels é o RegisterExtractEntitiesWorker com o
+// override de extração por org ligado (org_model_config stage=extraction).
+func RegisterExtractEntitiesWorkerWithOrgModels(workers *river.Workers, pool *pgxpool.Pool, p llm.Provider, resolver extractResolver, cfg config.LLMConfig) error {
+	if p == nil {
+		return errors.New("ExtractEntitiesWorker: llm provider nil — não registrado")
+	}
+	w := NewExtractEntitiesWorker(pool, p, resolver)
+	w.EnableOrgModels(cfg)
+	return river.AddWorkerSafely(workers, w)
 }
 
 func (w *ExtractEntitiesWorker) Work(ctx context.Context, job *river.Job[ExtractEntitiesArgs]) error {
@@ -125,8 +196,8 @@ func (w *ExtractEntitiesWorker) Work(ctx context.Context, job *river.Job[Extract
 		return nil
 	}
 
-	// 2. Chama LLM extractor (resolvido ao vivo: config global > .env)
-	extractLLM := w.extractor(ctx)
+	// 2. Chama LLM extractor (override da org > config global > .env)
+	extractLLM := w.extractorFor(ctx, args.OrganizationID)
 	extracted, err := entities.Extract(ctx, extractLLM, content, createdAt)
 	if err != nil {
 		return fmt.Errorf("extract_entities: LLM page %d: %w", args.PageID, err)

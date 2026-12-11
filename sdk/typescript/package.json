@@ -1,0 +1,63 @@
+{
+  "name": "nexusyn",
+  "version": "0.1.0",
+  "description": "Official TypeScript/JavaScript client for the Nexusyn memory API \u2014 long-term, time-aware memory for AI agents.",
+  "license": "Apache-2.0",
+  "author": "RedFoxCode",
+  "homepage": "https://nexusyn.ai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nexusyn/engine.git",
+    "directory": "sdk/typescript"
+  },
+  "keywords": [
+    "memory",
+    "ai-agents",
+    "llm",
+    "rag",
+    "long-term-memory",
+    "nexusyn"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./ai-sdk": {
+      "types": "./dist/ai-sdk.d.ts",
+      "import": "./dist/ai-sdk.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && tsc --ignoreConfig --noEmit --strict --module NodeNext --moduleResolution NodeNext --target ES2022 --skipLibCheck test/consumer-types.ts && node --test test/client.test.js test/ai-sdk.test.js"
+  },
+  "devDependencies": {
+    "ai": "^7.0.176",
+    "typescript": "^7.0.2",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "ai": ">=5",
+    "zod": "^3.25.76 || ^4.1.8"
+  },
+  "peerDependenciesMeta": {
+    "ai": {
+      "optional": true
+    },
+    "zod": {
+      "optional": true
+    }
+  }
+}

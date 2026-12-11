@@ -128,6 +128,7 @@ type exportPage struct {
 	Title     string    `json:"title"`
 	Domain    string    `json:"domain"`
 	Project   string    `json:"project,omitempty"`
+	UserID    string    `json:"user_id,omitempty"`
 	Agent     string    `json:"agent,omitempty"`
 	Content   string    `json:"content"`
 	CreatedAt time.Time `json:"created_at"`
@@ -160,12 +161,19 @@ func ExportHandler(pool *pgxpool.Pool) http.HandlerFunc {
 		} else {
 			where, args = pageFilter(orgID, r.URL.Query().Get("domain"),
 				r.URL.Query().Get("project"), strings.TrimSpace(r.URL.Query().Get("q")), "p")
+			// user_id: exporta só as memórias de um usuário final (portabilidade
+			// LGPD/GDPR do titular, no app do cliente).
+			where, args, err = withUserID(where, args, r.URL.Query().Get("user_id"), "p")
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 
 		out := []exportPage{}
 		err = tenant.RunWithTenantReadOnly(r.Context(), pool, orgID, func(tx pgx.Tx) error {
 			rows, qerr := tx.Query(r.Context(), fmt.Sprintf(
-				`SELECT p.id, p.title, p.domain, COALESCE(p.project, ''), COALESCE(a.slug, ''), p.content, p.created_at
+				`SELECT p.id, p.title, p.domain, COALESCE(p.project, ''), COALESCE(p.user_id, ''), COALESCE(a.slug, ''), p.content, p.created_at
 				 FROM pages p LEFT JOIN agents a ON a.id = p.agent_id
 				 WHERE %s ORDER BY p.created_at DESC LIMIT %d`, where, maxExportPages), args...)
 			if qerr != nil {
@@ -174,7 +182,7 @@ func ExportHandler(pool *pgxpool.Pool) http.HandlerFunc {
 			defer rows.Close()
 			for rows.Next() {
 				var p exportPage
-				if serr := rows.Scan(&p.ID, &p.Title, &p.Domain, &p.Project, &p.Agent, &p.Content, &p.CreatedAt); serr != nil {
+				if serr := rows.Scan(&p.ID, &p.Title, &p.Domain, &p.Project, &p.UserID, &p.Agent, &p.Content, &p.CreatedAt); serr != nil {
 					return serr
 				}
 				out = append(out, p)

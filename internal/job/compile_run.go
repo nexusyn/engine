@@ -13,6 +13,7 @@ import (
 
 	"github.com/nexusyn/engine/internal/core/compile"
 	"github.com/nexusyn/engine/internal/core/ingest"
+	"github.com/nexusyn/engine/internal/core/memver"
 	"github.com/nexusyn/engine/internal/dateutil"
 	"github.com/nexusyn/engine/internal/provider/llm"
 	"github.com/nexusyn/engine/internal/tenant"
@@ -145,6 +146,7 @@ func gatherDomainDocs(ctx context.Context, pool *pgxpool.Pool, orgID int64, doma
 		rows, e := tx.Query(ctx,
 			`SELECT title, content FROM pages
 			 WHERE organization_id = $1 AND valid_to IS NULL AND domain = $2
+			   AND user_id IS NULL -- memória de usuário final não vira derivado da org
 			 ORDER BY created_at DESC LIMIT $3`, orgID, domain, limit)
 		if e != nil {
 			return e
@@ -175,6 +177,8 @@ func persistPages(ctx context.Context, pool *pgxpool.Pool, insertClient *river.C
 		return 0, nil
 	}
 	// Proveniência (auditoria): registra que a página é compilada e de quais memórias-fonte.
+	// No UPDATE as fontes são SOMADAS às que a página já tinha (updateCompiledPage):
+	// a recompilação por fonte alterada (RefreshDerivedJob) precisa saber de todas.
 	meta, _ := json.Marshal(map[string]any{"compiled": true, "source_page_ids": sourceIDs})
 	saved := 0
 	seen := map[string]bool{}
@@ -202,22 +206,19 @@ func persistPages(ctx context.Context, pool *pgxpool.Pool, insertClient *river.C
 			//      no mesmo domínio → atualiza a página existente em vez de inserir.
 			//   3) senão, é novo de verdade → insere.
 			var pageID int64
-			ct, e := tx.Exec(ctx,
-				`UPDATE pages SET title = $3, content = $4, source_type = 'compiled', agent_id = NULLIF($6, 0), metadata = $7::jsonb
-				 WHERE organization_id = $1 AND slug = $2 AND domain = $5 AND project IS NOT DISTINCT FROM NULLIF($8, '') AND valid_to IS NULL`,
-				orgID, slug, title, p.Content, domain, agentID, meta, project)
-			if e != nil {
-				return e
+			var slugID int64
+			se := tx.QueryRow(ctx,
+				`SELECT id FROM pages WHERE organization_id = $1 AND slug = $2 AND domain = $3 AND project IS NOT DISTINCT FROM NULLIF($4, '') AND valid_to IS NULL
+				 ORDER BY id DESC LIMIT 1`,
+				orgID, slug, domain, project).Scan(&slugID)
+			if se != nil && !errors.Is(se, pgx.ErrNoRows) {
+				return se
 			}
-			if ct.RowsAffected() > 0 {
-				if e := tx.QueryRow(ctx,
-					`SELECT id FROM pages WHERE organization_id = $1 AND slug = $2 AND domain = $3 AND project IS NOT DISTINCT FROM NULLIF($4, '') AND valid_to IS NULL`,
-					orgID, slug, domain, project).Scan(&pageID); e != nil {
+			if slugID > 0 {
+				if e := updateCompiledPage(ctx, tx, orgID, slugID, agentID, title, p.Content, meta); e != nil {
 					return e
 				}
-				if _, e := tx.Exec(ctx, `DELETE FROM chunks WHERE page_id = $1 AND organization_id = $2`, pageID, orgID); e != nil {
-					return e
-				}
+				pageID = slugID
 			} else {
 				var dupID int64
 				derr := tx.QueryRow(ctx,
@@ -229,12 +230,7 @@ func persistPages(ctx context.Context, pool *pgxpool.Pool, insertClient *river.C
 				switch {
 				case derr == nil:
 					// near-dup de outra rodada (slug derivou) → atualiza ela.
-					if _, e := tx.Exec(ctx,
-						`UPDATE pages SET title = $2, content = $3, source_type = 'compiled', agent_id = NULLIF($4, 0), metadata = $5::jsonb
-						 WHERE id = $1`, dupID, title, p.Content, agentID, meta); e != nil {
-						return e
-					}
-					if _, e := tx.Exec(ctx, `DELETE FROM chunks WHERE page_id = $1 AND organization_id = $2`, dupID, orgID); e != nil {
+					if e := updateCompiledPage(ctx, tx, orgID, dupID, agentID, title, p.Content, meta); e != nil {
 						return e
 					}
 					pageID = dupID
@@ -267,4 +263,29 @@ func persistPages(ctx context.Context, pool *pgxpool.Pool, insertClient *river.C
 		}
 	}
 	return saved, err
+}
+
+// maxSourceIDs limita a proveniência acumulada de uma página derivada.
+const maxSourceIDs = 200
+
+// updateCompiledPage reescreve uma página derivada existente: guarda a versão
+// atual (page_revisions), soma as fontes novas às antigas em source_page_ids
+// (as mais recentes, até maxSourceIDs) e limpa os chunks (o chamador re-chunka).
+func updateCompiledPage(ctx context.Context, tx pgx.Tx, orgID, pageID, agentID int64, title, content string, meta []byte) error {
+	if _, err := memver.Snapshot(ctx, tx, orgID, pageID, agentID, memver.ReasonCompile); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE pages SET title = $2, content = $3, source_type = 'compiled', agent_id = NULLIF($4::bigint, 0),
+		        metadata = COALESCE(metadata, '{}'::jsonb) || $5::jsonb || jsonb_build_object('source_page_ids', (
+		            SELECT COALESCE(jsonb_agg(x ORDER BY x DESC), '[]'::jsonb) FROM (
+		                SELECT DISTINCT (e)::bigint AS x
+		                FROM jsonb_array_elements_text(
+		                    COALESCE(metadata->'source_page_ids', '[]'::jsonb) || COALESCE($5::jsonb->'source_page_ids', '[]'::jsonb)) e
+		                ORDER BY 1 DESC LIMIT $6) ids))
+		 WHERE id = $1 AND organization_id = $7`, pageID, title, content, agentID, meta, maxSourceIDs, orgID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM chunks WHERE page_id = $1 AND organization_id = $2`, pageID, orgID)
+	return err
 }

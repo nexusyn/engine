@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
@@ -87,24 +88,48 @@ func runWorker() error {
 		slog.Warn("embed provider not configured — EmbedBatch jobs ficarão pendentes (JINA_API_KEY ausente)")
 	}
 
+	// Webhooks: sempre registrados (não dependem de LLM/embed). Sem CONFIG_ENC_KEY
+	// as entregas são canceladas (o segredo é cifrado e não há como assinar).
+	if err := job.RegisterWebhookWorkers(workers, pool, cfgCipher); err != nil {
+		return fmt.Errorf("register webhook workers: %w", err)
+	}
+
 	// Registra ExtractEntities + BuildUserProfile + ScheduleProfileRebuild se
 	// LLM provider configurado. Sem LLM, jobs ficam retryable até worker certo
 	// aparecer.
 	var profilePeriodic *river.PeriodicJob
+	// refreshLLM refaz os derivados quando uma fonte muda: o LLM do compile se
+	// houver (mesma escrita das páginas), senão o router global.
+	var refreshLLM llm.Provider
 	if llmProvider, lerr := llm.Factory(cfg.LLM); lerr == nil && llmProvider != nil {
+		refreshLLM = llmProvider
 		// Extractor pode usar um modelo dedicado (EXTRACT_PROVIDER/MODEL) —
 		// barato/rápido pra o alto volume de ingest. Vazio → router global.
+		// Com a MESMA cadeia de reserva do router (LLM_FALLBACKS): sem ela, o extractor
+		// dedicado ficava preso a um provedor só e a extração inteira parava junto com ele.
 		extractLLM := llmProvider
 		if cfg.LLM.ExtractProvider != "" {
-			if p, berr := llm.BuildFor(cfg.LLM, cfg.LLM.ExtractProvider, cfg.LLM.ExtractModel); berr == nil && p != nil {
+			if p, berr := llm.BuildForWithFallbacks(cfg.LLM, cfg.LLM.ExtractProvider, cfg.LLM.ExtractModel); berr == nil && p != nil {
 				extractLLM = p
 			} else {
 				slog.Warn("extract provider dedicado falhou, usando router global", "provider", cfg.LLM.ExtractProvider, "err", berr)
 			}
 		}
 		extractRes := modelresolver.New(pool, cfgCipher, *cfg, nil, extractLLM, nil, nil)
-		if err := job.RegisterExtractEntitiesWorker(workers, pool, extractLLM, extractRes); err != nil {
+		// Override de extração por org (org_model_config stage=extraction), ex. a ponte de
+		// CLIs numa org: o provider da org vai primeiro, o extractLLM fica de reserva.
+		if err := job.RegisterExtractEntitiesWorkerWithOrgModels(workers, pool, extractLLM, extractRes, cfg.LLM); err != nil {
 			return fmt.Errorf("register extract entities worker: %w", err)
+		}
+		// Fatos atômicos (Trilha 2.1): registrado sempre; só recebe jobs com
+		// NEXUS_FACT_EXTRACTION=true.
+		if err := job.RegisterExtractFactsWorker(workers, pool, extractLLM, extractRes); err != nil {
+			return fmt.Errorf("register extract facts worker: %w", err)
+		}
+		// Memória sempre atualizada (Fase 2): registrado sempre; só recebe jobs com
+		// NEXUS_SUPERSEDE_DETECT=shadow|on ou da varredura (nexus supersede-scan).
+		if err := job.RegisterDetectSupersedeWorker(workers, pool, extractLLM, extractRes); err != nil {
+			return fmt.Errorf("register detect supersede worker: %w", err)
 		}
 		slog.Info("extract entities worker registered",
 			"llm_provider", extractLLM.Name(),
@@ -133,6 +158,7 @@ func runWorker() error {
 			compileModel = "MiniMax-M3.1-Flash"
 		}
 		if cp, e := llm.BuildFor(cfg.LLM, "minimax", compileModel); e == nil && cp != nil {
+			refreshLLM = cp
 			if err := job.RegisterCompileWorkers(workers, pool, cp,
 				cfg.Compile.MaxItemsPerRun, cfg.Compile.MaxOrgsPerTick, cfg.Compile.Agent); err != nil {
 				return fmt.Errorf("register compile workers: %w", err)
@@ -148,7 +174,25 @@ func runWorker() error {
 		}
 	}
 
-	periodics := make([]*river.PeriodicJob, 0, 2)
+	// Memória sempre atualizada (Fase 3): derivados refeitos quando a fonte muda
+	// (NEXUS_DERIVED_REFRESH=off desliga o enfileiramento).
+	if refreshLLM != nil {
+		if err := job.RegisterRefreshDerivedWorker(workers, pool, refreshLLM); err != nil {
+			return fmt.Errorf("register refresh derived worker: %w", err)
+		}
+		slog.Info("memory freshness workers registered",
+			"refresh_llm", refreshLLM.Name()+"/"+refreshLLM.Model(),
+			"supersede_detect", job.SupersedeDetectMode(),
+			"derived_refresh", job.DerivedRefreshEnabled())
+	} else {
+		slog.Warn("sem LLM — refresh_derived não registrado (jobs ficam pendentes)")
+	}
+
+	periodics := make([]*river.PeriodicJob, 0, 3)
+	if embedConfigured {
+		// Rede de segurança contra chunks órfãos (ver NewEmbedSweepPeriodicJob).
+		periodics = append(periodics, job.NewEmbedSweepPeriodicJob(time.Minute))
+	}
 	if profilePeriodic != nil {
 		periodics = append(periodics, profilePeriodic)
 	}
@@ -164,8 +208,7 @@ func runWorker() error {
 	if err := client.Start(ctx); err != nil {
 		return fmt.Errorf("river start: %w", err)
 	}
-	slog.Info("river workers started",
-		"queues", []string{"default", "ingest", "embed", "compile"})
+	slog.Info("river workers started", "queues", job.QueueNames())
 
 	// Aguarda sinal de shutdown
 	sigCh := make(chan os.Signal, 1)
