@@ -106,6 +106,16 @@ func main() {
 			slog.Error("reextract failed", "err", err)
 			os.Exit(1)
 		}
+	case "supersede-scan":
+		if err := runSupersedeScan(args); err != nil {
+			slog.Error("supersede-scan failed", "err", err)
+			os.Exit(1)
+		}
+	case "supersede-apply":
+		if err := runSupersedeApply(args); err != nil {
+			slog.Error("supersede-apply failed", "err", err)
+			os.Exit(1)
+		}
 	case "dedup-entities":
 		if err := runDedupEntities(args); err != nil {
 			slog.Error("dedup-entities failed", "err", err)
@@ -143,6 +153,10 @@ Comandos:
   migrate            Migrations DB (subcommands: up, down, status) [TODO]
   bench longmemeval  Roda bench LongMemEval [TODO]
   admin reset        Trunca tabelas (test only) [TODO]
+  supersede-scan     Varre as memórias de uma org e sugere substituições (não fecha nada)
+                     --org N [--project p] [--limit n] [--report arquivo.md] [--report-only]
+  supersede-apply    Aplica substituições sugeridas (N2: precisa de --yes)
+                     --org N (--ids 1,2 | --all-pending --min-confidence 0.9) --yes
   version            Imprime versão
   help               Esta mensagem
 
@@ -407,6 +421,9 @@ func runServe(args []string) error {
 		r.With(auth.RequireAbility("admin")).Get("/admin/model-config", api.PlatformModelConfigGetHandler(pool, cfgCipher, *cfg))
 		r.With(auth.RequireAbility("admin")).Put("/admin/model-config", api.PlatformModelConfigPutHandler(pool, cfgCipher))
 		r.With(auth.RequireAbility("admin")).Post("/admin/model-config/test", api.PlatformModelConfigTestHandler(pool, cfgCipher, *cfg))
+		// Monitor de provedores (Jina/MiniMax): sonda as 4 etapas + falhas do vetor + embeddings
+		// pendentes. O console chama periodicamente e avisa o operador por e-mail.
+		r.With(auth.RequireAbility("admin")).Get("/admin/providers-health", api.ProvidersHealthHandler(pool, cfgCipher, *cfg))
 
 		// Re-index de embeddings (troca de modelo de embed): re-embedda todos os
 		// chunks com o modelo corrente. Admin-only.
@@ -470,6 +487,12 @@ func runServe(args []string) error {
 		r.Get("/memories/{id}", api.MemoryGetHandler(pool))
 		r.Put("/memories/{id}", api.MemoryUpdateHandler(pool))
 		r.Delete("/memories/{id}", api.MemoryDeleteHandler(pool))
+		// Memória sempre atualizada: versões guardadas + cadeia de substituição,
+		// desfazer (restore) e a fila de revisão de substituições sugeridas.
+		r.Get("/memories/{id}/history", api.MemoryHistoryHandler(pool))
+		r.With(auth.RequireAbility("write")).Post("/memories/{id}/restore", api.MemoryRestoreHandler(pool))
+		r.Get("/supersede-candidates", api.SupersedeCandidatesHandler(pool))
+		r.With(auth.RequireAbility("write")).Post("/supersede-candidates/decide", api.SupersedeDecideHandler(pool))
 
 		// Compile "Karpathy": LLM lê memory+knowledge → sintetiza páginas wiki
 		// interligadas (domain=wiki). knowledge=entrada, wiki=saída compilada.
@@ -482,10 +505,15 @@ func runServe(args []string) error {
 		// (notificação ao dono). Tenant-scoped por RLS.
 		r.Get("/events", api.EventsListHandler(pool))
 
-		// Dashboard: CRUD de webhooks (config; entrega = futuro).
+		// Webhooks: config + entrega assinada (jobs webhook_event/webhook_delivery).
+		// Segredo cifrado com CONFIG_ENC_KEY: sem cipher, criar/rotacionar → 503.
 		r.Get("/webhooks", api.WebhooksListHandler(pool))
-		r.Post("/webhooks", api.WebhookCreateHandler(pool))
+		r.Post("/webhooks", api.WebhookCreateHandler(pool, cfgCipher))
 		r.Delete("/webhooks/{id}", api.WebhookDeleteHandler(pool))
+		r.Post("/webhooks/{id}/rotate-secret", api.WebhookRotateSecretHandler(pool, cfgCipher))
+		r.Post("/webhooks/{id}/enable", api.WebhookEnableHandler(pool))
+		r.Post("/webhooks/{id}/ping", api.WebhookPingHandler(pool))
+		r.Get("/webhooks/{id}/deliveries", api.WebhookDeliveriesHandler(pool))
 
 		// Fase 0: /v1/eval — mini-bench (12 casos) com o modelo resolvido da org
 		// ("test performance" do dashboard). Síncrono, ~30-40s.

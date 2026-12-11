@@ -49,8 +49,16 @@ func (c ModelChoice) Validate() error {
 	if c.Provider == "" {
 		return fmt.Errorf("provider é obrigatório")
 	}
+	if operatorOnlyProviders[c.Provider] {
+		return fmt.Errorf("provider %q não pode ser escolhido pela org", c.Provider)
+	}
 	return nil
 }
+
+// operatorOnlyProviders — provedores que nenhuma org grava pelo PUT /v1/config/models
+// (qualquer token admin de cliente alcança esse endpoint). "clibridge" roda CLIs de
+// assinatura pessoal do operador no host: só o operador liga, direto no banco.
+var operatorOnlyProviders = map[string]bool{"clibridge": true}
 
 // Load retorna as etapas configuradas da org (vazio = usa defaults globais).
 func Load(ctx context.Context, pool *pgxpool.Pool, orgID int64) ([]ModelChoice, error) {

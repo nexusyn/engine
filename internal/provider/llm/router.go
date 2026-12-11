@@ -21,8 +21,12 @@ func (e *HTTPError) Error() string {
 }
 
 // isRetryable retorna true para status codes onde vale tentar fallback.
-// 429 (rate limit), 408 (timeout), 5xx (server errors). NÃO inclui 4xx
-// não-retryable (400, 401, 403, 404) porque indicam bug no request.
+// 429 (rate limit), 408 (timeout), 402 (sem crédito), 5xx (server errors). NÃO
+// inclui 400, 401, 403, 404, que indicam bug no request.
+//
+// 402 entrou em 2026-12-09: a MiniMax estourou a cota, o OpenRouter respondeu 402
+// (sem crédito) e o router abortou ali, sem chegar aos provedores seguintes que
+// estavam no ar. Falta de crédito é do provedor, não do request: outro resolve.
 func isRetryable(err error) bool {
 	if err == nil {
 		return false
@@ -30,7 +34,7 @@ func isRetryable(err error) bool {
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
 		s := httpErr.Status
-		return s == 429 || s == 408 || (s >= 500 && s <= 599)
+		return s == 429 || s == 408 || s == 402 || (s >= 500 && s <= 599)
 	}
 	// Erros de rede (DNS, connection refused, timeout) — wrapped pelo http client
 	// não são *HTTPError, mas valem fallback.

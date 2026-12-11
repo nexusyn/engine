@@ -17,6 +17,7 @@ import (
 
 	domains "github.com/nexusyn/engine/internal/core/domain"
 	"github.com/nexusyn/engine/internal/core/ingest"
+	"github.com/nexusyn/engine/internal/core/memver"
 	"github.com/nexusyn/engine/internal/core/redact"
 	"github.com/nexusyn/engine/internal/dateutil"
 	"github.com/nexusyn/engine/internal/provider/embed"
@@ -35,12 +36,20 @@ type IngestArgs struct {
 	Content        string         `json:"content"`
 	Domain         string         `json:"domain,omitempty"`  // memory | wiki | source | ...
 	Project        string         `json:"project,omitempty"` // segmento de projeto na org; "" = global (NULL)
+	UserID         string         `json:"user_id,omitempty"` // usuário final; "" = memória da org (NULL)
 	Metadata       map[string]any `json:"metadata,omitempty"`
 	// CreatedAt opcional: preserva a cronologia original no import (round-trip
 	// export→import). nil = now() (comportamento padrão do ingest). Só o
 	// POST /v1/import popula — o /v1/ingest público NÃO expõe (cliente comum
 	// não backdata memória).
 	CreatedAt *time.Time `json:"created_at,omitempty"`
+	// Topic = chave de assunto opcional ("reachyn/prod"), já normalizada
+	// (memver.NormalizeTopic). Memória nova com o mesmo (org, project, user_id,
+	// topic) fecha a anterior apontando para a nova (superseded_by).
+	Topic string `json:"topic,omitempty"`
+	// Supersedes = ids que esta memória substitui (o agente buscou antes e sabe o
+	// que está trocando). Fechados com superseded_by = id novo.
+	Supersedes []int64 `json:"supersedes,omitempty"`
 }
 
 func (IngestArgs) Kind() string { return "ingest" }
@@ -173,6 +182,28 @@ func (w *IngestWorker) Work(ctx context.Context, job *river.Job[IngestArgs]) err
 
 	var pageID int64
 	var deduped bool
+	var closedIDs []int64 // memórias fechadas por esta (refaz os derivados delas)
+	scope := memver.Scope{OrgID: args.OrganizationID, Project: args.Project, UserID: args.UserID}
+	// applySupersede fecha o que a memória vigente `current` substitui: topic e
+	// supersedes explícitos. Roda também no NOOP de hash (re-gravar a mesma memória
+	// com um topic/supersedes novo ainda vale).
+	applySupersede := func(tx pgx.Tx, current int64) error {
+		byTopic, e := memver.SupersedeTopic(ctx, tx, scope, current, args.Topic)
+		if e != nil {
+			return e
+		}
+		explicit, e := memver.SupersedeExplicit(ctx, tx, scope, current, args.Supersedes)
+		if e != nil {
+			return e
+		}
+		closedIDs = append(closedIDs, byTopic...)
+		closedIDs = append(closedIDs, explicit...)
+		if len(byTopic)+len(explicit) > 0 {
+			slog.Info("ingest: supersede", "org_id", args.OrganizationID, "page_id", current,
+				"by_topic", byTopic, "explicit", explicit)
+		}
+		return nil
+	}
 	err = tenant.RunWithTenant(ctx, w.pool, args.OrganizationID, func(tx pgx.Tx) error {
 		// 0. Dedup determinístico (Módulo A): re-insert literal? Se já existe page
 		// VIGENTE com mesmo (org, domain, content_hash), é a MESMA memória → NOOP
@@ -181,31 +212,35 @@ func (w *IngestWorker) Work(ctx context.Context, job *river.Job[IngestArgs]) err
 		derr := tx.QueryRow(ctx, `
 			SELECT id FROM pages
 			WHERE organization_id = $1 AND domain = $2 AND content_hash = $3 AND valid_to IS NULL
+			  AND project IS NOT DISTINCT FROM NULLIF($4, '')
+			  AND user_id IS NOT DISTINCT FROM NULLIF($5, '')
 			LIMIT 1
-		`, args.OrganizationID, domain, contentHash).Scan(&existingID)
+		`, args.OrganizationID, domain, contentHash, args.Project, args.UserID).Scan(&existingID)
 		switch {
 		case derr == nil:
 			deduped = true
+			pageID = existingID
 			slog.Info("ingest: dedup skip (content_hash igual)",
 				"org_id", args.OrganizationID, "existing_page_id", existingID, "slug", slug)
-			return nil
+			return applySupersede(tx, existingID)
 		case errors.Is(derr, pgx.ErrNoRows):
 			// não é duplicata literal — segue pro INSERT
 		default:
 			return fmt.Errorf("dedup check: %w", derr)
 		}
 
-		// 0.5 Dedup semântico (Módulo A): supersede paráfrase muito similar e devolve
-		// o arg de embedding (pgvector ou nil) pro INSERT da page nova.
-		embArg, sdErr := semanticDedup(ctx, tx, args.OrganizationID, domain, contentHash, pageVec, slug)
+		// 0.5 Dedup semântico (Módulo A): acha a paráfrase muito similar (fechada
+		// depois do INSERT, apontando para a nova) e devolve o arg de embedding
+		// (pgvector ou nil) pro INSERT da page nova.
+		embArg, paraphraseID, sdErr := semanticDedup(ctx, tx, args.OrganizationID, domain, args.Project, args.UserID, contentHash, pageVec)
 		if sdErr != nil {
 			return sdErr
 		}
 
 		// 1. INSERT page (sem embedding — chunks que carregam)
 		err := tx.QueryRow(ctx, `
-			INSERT INTO pages (organization_id, agent_id, slug, title, content, domain, project, source_type, metadata, content_hash, embedding, created_at)
-			VALUES ($1, NULLIF($2, 0), $3, $4, $5, $6, NULLIF($7, ''), 'raw', $8::jsonb, $9, $10, COALESCE($11, now()))
+			INSERT INTO pages (organization_id, agent_id, slug, title, content, domain, project, user_id, source_type, metadata, content_hash, embedding, created_at)
+			VALUES ($1, NULLIF($2, 0), $3, $4, $5, $6, NULLIF($7, ''), NULLIF($12, ''), 'raw', $8::jsonb, $9, $10, COALESCE($11, now()))
 			RETURNING id
 		`,
 			args.OrganizationID,
@@ -219,6 +254,7 @@ func (w *IngestWorker) Work(ctx context.Context, job *river.Job[IngestArgs]) err
 			contentHash,
 			embArg,
 			args.CreatedAt, // nil → now() (só o import backdata)
+			args.UserID,    // NULLIF('') → NULL = memória da org
 		).Scan(&pageID)
 		if err != nil {
 			return fmt.Errorf("insert page: %w", err)
@@ -234,6 +270,21 @@ func (w *IngestWorker) Work(ctx context.Context, job *river.Job[IngestArgs]) err
 			}
 		}
 
+		if paraphraseID > 0 {
+			closed, cerr := memver.Close(ctx, tx, args.OrganizationID, paraphraseID, pageID, memver.ReasonParaphr)
+			if cerr != nil {
+				return fmt.Errorf("dedup semantico supersede: %w", cerr)
+			}
+			if closed {
+				closedIDs = append(closedIDs, paraphraseID)
+				slog.Info("ingest: dedup semantico supersede (parafrase)",
+					"org_id", args.OrganizationID, "superseded_page_id", paraphraseID, "new_page_id", pageID, "slug", slug)
+			}
+		}
+		if err := applySupersede(tx, pageID); err != nil {
+			return err
+		}
+
 		slog.Info("ingest done",
 			"job_id", job.ID,
 			"page_id", pageID,
@@ -245,7 +296,16 @@ func (w *IngestWorker) Work(ctx context.Context, job *river.Job[IngestArgs]) err
 		return err
 	}
 	if deduped {
-		return nil // NOOP: memória idêntica já existia — nada a embedar/extrair
+		// NOOP: memória idêntica já existia — nada a embedar/extrair. Só os
+		// derivados das que ela acabou de substituir (topic/supersedes) mudam.
+		if len(closedIDs) > 0 {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if client, cerr := NewInsertOnlyClient(w.pool); cerr == nil {
+				EnqueueRefreshDerived(bgCtx, client, args.OrganizationID, closedIDs...) //nolint:contextcheck // detach intencional (follow-up job)
+			}
+		}
+		return nil
 	}
 
 	// Trigger follow-up jobs async em goroutine detached (sobrevive ao return do worker).
@@ -267,6 +327,13 @@ func (w *IngestWorker) Work(ctx context.Context, job *river.Job[IngestArgs]) err
 		if eerr := EnqueueExtractEntities(bgCtx, client, args.OrganizationID, pageID); eerr != nil {
 			slog.Warn("ingest: enqueue extract entities", "err", eerr)
 		}
+		if eerr := EnqueueExtractFacts(bgCtx, client, args.OrganizationID, pageID); eerr != nil {
+			slog.Warn("ingest: enqueue extract facts", "err", eerr)
+		}
+		// Memória sempre atualizada: derivados das fechadas são refeitos; a nova é
+		// comparada com as vizinhas (modo NEXUS_SUPERSEDE_DETECT).
+		EnqueueRefreshDerived(bgCtx, client, args.OrganizationID, closedIDs...)
+		EnqueueDetectSupersede(bgCtx, client, args.OrganizationID, pageID)
 	}()
 
 	return nil
@@ -281,13 +348,18 @@ func hashContent(s string) []byte {
 	return sum[:]
 }
 
-// semanticDedup faz o dedup semântico (Módulo A): se pageVec for muito similar
-// (cosine >= 0.92) a uma page vigente do mesmo (org, domain), supersede a antiga
-// (valid_to=now() + remove chunks do recall). Retorna o arg de embedding pro
-// INSERT da page nova (pgvector.Vector) ou nil se não houve embed.
-func semanticDedup(ctx context.Context, tx pgx.Tx, org int64, domain string, contentHash []byte, pageVec []float32, slug string) (any, error) {
+// semanticDedup acha a paráfrase (Módulo A): se pageVec for muito similar
+// (cosine >= 0.92) a uma page vigente do mesmo (org, domain, project, user_id),
+// devolve o id dela para ser fechada DEPOIS do INSERT, apontando para a nova
+// (superseded_by). Retorna também o arg de embedding pro INSERT (pgvector.Vector
+// ou nil se não houve embed).
+//
+// O escopo (project, user_id) entra no filtro: uma paráfrase de OUTRO projeto ou de
+// OUTRO usuário final nunca supersede a memória — senão um usuário apagaria a
+// memória de outro (e um projeto a de outro).
+func semanticDedup(ctx context.Context, tx pgx.Tx, org int64, domain, project, userID string, contentHash []byte, pageVec []float32) (any, int64, error) {
 	if pageVec == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
 	vec := pgvector.NewVector(pageVec)
 	var simID int64
@@ -296,21 +368,16 @@ func semanticDedup(ctx context.Context, tx pgx.Tx, org int64, domain string, con
 		SELECT id, (embedding <=> $4) AS dist FROM pages
 		WHERE organization_id = $1 AND domain = $2 AND valid_to IS NULL
 		  AND embedding IS NOT NULL AND content_hash IS DISTINCT FROM $3
+		  AND project IS NOT DISTINCT FROM NULLIF($5, '')
+		  AND user_id IS NOT DISTINCT FROM NULLIF($6, '')
 		ORDER BY embedding <=> $4 LIMIT 1
-	`, org, domain, contentHash, vec).Scan(&simID, &dist)
+	`, org, domain, contentHash, vec, project, userID).Scan(&simID, &dist)
 	switch {
 	case serr == nil && dist <= dedupMaxCosineDist:
-		if _, uerr := tx.Exec(ctx, `UPDATE pages SET valid_to = now() WHERE id = $1 AND valid_to IS NULL`, simID); uerr != nil {
-			return vec, fmt.Errorf("dedup semantico supersede: %w", uerr)
-		}
-		if _, cerr := tx.Exec(ctx, `DELETE FROM chunks WHERE page_id = $1`, simID); cerr != nil {
-			return vec, fmt.Errorf("dedup semantico cleanup: %w", cerr)
-		}
-		slog.Info("ingest: dedup semantico supersede (parafrase)",
-			"org_id", org, "superseded_page_id", simID, "cosine", 1-dist, "slug", slug)
+		return vec, simID, nil
 	case serr == nil, errors.Is(serr, pgx.ErrNoRows):
+		return vec, 0, nil
 	default:
-		return vec, fmt.Errorf("dedup semantico busca: %w", serr)
+		return vec, 0, fmt.Errorf("dedup semantico busca: %w", serr)
 	}
-	return vec, nil
 }

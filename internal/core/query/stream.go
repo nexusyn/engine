@@ -94,11 +94,14 @@ func (s *Service) QueryStream(ctx context.Context, orgID int64, opts Options) (<
 		results, err = s.searchMultiHop(ctx, orgID, opts, mode, searchLimit)
 	} else {
 		results, err = s.search.Search(ctx, orgID, search.Options{
-			Query:  opts.Question,
-			Limit:  searchLimit,
-			Mode:   mode,
-			Domain: opts.Domain,
-			AsOf:   asOf,
+			Query:    opts.Question,
+			Limit:    searchLimit,
+			Mode:     mode,
+			Domain:   opts.Domain,
+			Project:  opts.Project,
+			UserID:   opts.UserID,
+			Metadata: opts.Metadata,
+			AsOf:     asOf,
 		})
 	}
 	if err != nil {
@@ -172,7 +175,8 @@ func (s *Service) QueryStream(ctx context.Context, orgID int64, opts Options) (<
 		// Sprint 1.5 — preference injection (mesma lógica do Query síncrono)
 		var knownFacts []PreferenceFact
 		var userProfile profile.Profile
-		if s.pool != nil && IsPreferenceQuery(opts.Question) {
+		// Com user_id, não injeta fatos/perfil da org (vazaria outro usuário) — ver Query.
+		if s.pool != nil && opts.UserID == "" && IsPreferenceQuery(opts.Question) {
 			if facts, lerr := LoadKnownFacts(ctx, s.pool, orgID, "", 30); lerr == nil {
 				knownFacts = facts
 			}

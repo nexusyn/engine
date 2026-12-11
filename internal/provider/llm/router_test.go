@@ -66,6 +66,19 @@ func TestRouter_FallbackOn500(t *testing.T) {
 	assert.Equal(t, "fb", res.Provider)
 }
 
+// Incidente 2026-12-09: MiniMax sem cota (502) → OpenRouter sem crédito (402) →
+// o router abortava sem tentar o 3º provedor, que estava no ar.
+func TestRouter_FallbackOn402SemCredito(t *testing.T) {
+	p1 := &stubProvider{name: "minimax", err: &HTTPError{Status: 502, Body: "Token Plan usage limit reached", Provider: "minimax"}}
+	p2 := &stubProvider{name: "openrouter", err: &HTTPError{Status: 402, Body: "requires more credits", Provider: "openrouter"}}
+	p3 := &stubProvider{name: "gemini", res: Result{Content: "ok", Provider: "gemini"}}
+
+	res, err := NewRouter(p1, p2, p3).Complete(context.Background(), Prompt{User: "hi"})
+
+	require.NoError(t, err)
+	assert.Equal(t, "gemini", res.Provider)
+}
+
 func TestRouter_NoFallbackOn401(t *testing.T) {
 	primary := &stubProvider{name: "p", err: &HTTPError{Status: 401, Body: "bad key", Provider: "p"}}
 	fallback := &stubProvider{name: "fb", res: Result{Content: "ok", Provider: "fb"}}
@@ -122,6 +135,7 @@ func TestIsRetryable(t *testing.T) {
 		{"nil", nil, false},
 		{"429", &HTTPError{Status: 429}, true},
 		{"408", &HTTPError{Status: 408}, true},
+		{"402-sem-credito", &HTTPError{Status: 402}, true},
 		{"500", &HTTPError{Status: 500}, true},
 		{"503", &HTTPError{Status: 503}, true},
 		{"400", &HTTPError{Status: 400}, false},

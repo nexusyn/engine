@@ -28,6 +28,7 @@ func TestModelChoice_Validate(t *testing.T) {
 		{"stage inválido", ModelChoice{Stage: "foo", Provider: "gemini"}, false},
 		{"stage vazio", ModelChoice{Stage: "", Provider: "gemini"}, false},
 		{"provider vazio", ModelChoice{Stage: "generation", Provider: ""}, false},
+		{"clibridge só operador", ModelChoice{Stage: "extraction", Provider: "clibridge", Model: "codex"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

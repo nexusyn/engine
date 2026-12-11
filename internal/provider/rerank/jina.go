@@ -17,9 +17,9 @@ const jinaBrowserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebK
 
 // JinaReranker chama Jina /v1/rerank (cross-encoder hospedado).
 //
-// jina-reranker-v3: multilíngue, hospedado → ~0.67s pra 32 docs vs ~20-68s no
-// TEI-CPU. Sem necessidade de sub-batch (a API aceita o pool inteiro). Manda
-// truncate=true + max_tokens_per_doc (chunks ~400 tok < 2048 → não trunca).
+// jina-reranker-v3.5: drop-in do v3 (mesmo schema RerankerV3Request),
+// multilíngue, hospedado. Sem sub-batch (a API aceita o pool inteiro). Manda
+// truncation=true + max_doc_length (chunks ~400 tok < 2048 → não trunca).
 type JinaReranker struct {
 	apiKey          string
 	baseURL         string
@@ -37,7 +37,7 @@ func NewJina(apiKey, model, baseURL string, timeout time.Duration, maxTokensPerD
 		baseURL = "https://api.jina.ai"
 	}
 	if model == "" {
-		model = "jina-reranker-v3"
+		model = "jina-reranker-v3.5"
 	}
 	if timeout == 0 {
 		timeout = 30 * time.Second

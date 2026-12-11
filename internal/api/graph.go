@@ -31,6 +31,8 @@ type graphEdge struct {
 // god-nodes (entidades mais conectadas) + as arestas ENTRE eles. É o ponto de
 // partida da navegação visual; expandir cada nó é GET /v1/entities/{slug}/related.
 // 14k nós não cabem de uma vez, então começamos pelos centrais. RLS via contexto.
+// Teto de 400: o mapa do console (setores por tipo) pede limit=400 pra preencher
+// os setores; 400 nós + as arestas entre eles seguem sendo uma única leitura.
 func GraphHandler(pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgID, err := tenant.OrgIDFromContext(r.Context())
@@ -38,7 +40,7 @@ func GraphHandler(pool *pgxpool.Pool) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "no tenant in context")
 			return
 		}
-		pg := parsePageParams(r, 40, 150) // default 40 nós, máx 150
+		pg := parsePageParams(r, 40, 400) // default 40 nós, máx 400
 
 		nodes := []graphNode{}
 		edges := []graphEdge{}

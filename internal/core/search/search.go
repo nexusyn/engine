@@ -103,15 +103,17 @@ func (s *Service) Search(ctx context.Context, orgID int64, opts Options) ([]Resu
 			if err != nil {
 				return err
 			}
+			ids = factsToParents(ctx, tx, ids)[0]
 			scores := makeScores(ids)
 			results, err = loadResults(ctx, tx, ids, scores, "vector", opts.AsOf)
 			return err
 
 		case ModeFTS:
-			ids, err := ftsSearch(ctx, tx, opts.Query, opts.Limit, opts.Domain, opts.Project)
+			ids, err := ftsSearch(ctx, tx, opts.Query, opts.Limit, opts.filter())
 			if err != nil {
 				return err
 			}
+			ids = factsToParents(ctx, tx, ids)[0]
 			scores := makeScores(ids)
 			results, err = loadResults(ctx, tx, ids, scores, "fts", opts.AsOf)
 			return err
@@ -133,12 +135,13 @@ func (s *Service) runVector(ctx context.Context, tx pgx.Tx, opts Options) ([]int
 	}
 	vecs, err := embedder.Embed(ctx, []string{opts.Query}, embed.InputTypeQuery)
 	if err != nil {
+		registrarFalhaVetor(err)
 		return nil, fmt.Errorf("search: embed query: %w", err)
 	}
 	if len(vecs) != 1 {
 		return nil, fmt.Errorf("search: embed retornou %d vetores (esperado 1)", len(vecs))
 	}
-	return vectorSearch(ctx, tx, vecs[0], opts.Limit, opts.Domain, opts.Project)
+	return vectorSearch(ctx, tx, vecs[0], opts.Limit, opts.filter())
 }
 
 // runHybrid roda vector + FTS + entity-match (Sprint 2.5) + data + graph-expansion
@@ -160,18 +163,19 @@ func (s *Service) runHybrid(ctx context.Context, tx pgx.Tx, opts Options, out *[
 		if err != nil {
 			vecErr = fmt.Errorf("embed query: %w", err)
 		} else if len(vecs) == 1 {
-			vecIDs, vecErr = vectorSearch(ctx, tx, vecs[0], candidatePool, opts.Domain, opts.Project)
+			vecIDs, vecErr = vectorSearch(ctx, tx, vecs[0], candidatePool, opts.filter())
 		}
 	}
+	registrarFalhaVetor(vecErr)
 
 	// FTS (sempre roda — não depende de provider externo)
-	ftsIDs, ftsErr = ftsSearch(ctx, tx, opts.Query, candidatePool, opts.Domain, opts.Project)
+	ftsIDs, ftsErr = ftsSearch(ctx, tx, opts.Query, candidatePool, opts.filter())
 
 	// Sprint 2.5 — entity-match (3º sinal). Trigram fuzzy em entities.name +
 	// alias match exato. Pega chunks de pages onde entities mencionadas na
 	// query foram extraídas. Falha graceful — sinal é opcional.
 	// Sprint 3.2 — asOf passa snapshot temporal (entities/edges válidos no time).
-	entIDs, entErr = entityMatchSearch(ctx, tx, opts.Query, candidatePool, opts.Domain, opts.Project, opts.AsOf)
+	entIDs, entErr = entityMatchSearch(ctx, tx, opts.Query, candidatePool, opts.filter(), opts.AsOf)
 
 	// Canal de data (migration 0022): se a query menciona datas, recupera os chunks
 	// com o token de data canônico. Determinístico — pega o chunk da data exata que
@@ -179,7 +183,7 @@ func (s *Service) runHybrid(ctx context.Context, tx pgx.Tx, opts Options, out *[
 	var dateIDs []int64
 	var dateErr error
 	if dq := dateutil.DateTSQuery(dateutil.StripContextDate(opts.Query)); dq != "" {
-		dateIDs, dateErr = dateSearch(ctx, tx, dq, candidatePool, opts.Domain, opts.Project)
+		dateIDs, dateErr = dateSearch(ctx, tx, dq, candidatePool, opts.filter())
 	}
 
 	// Fase 1 GraphRAG — graph-expansion (5º canal, sob NEXUS_GRAPH_EXPANSION).
@@ -188,7 +192,7 @@ func (s *Service) runHybrid(ctx context.Context, tx pgx.Tx, opts Options, out *[
 	var graphIDs []int64
 	var graphErr error
 	if graphExpansionEnabled(ctx, tx) {
-		graphIDs, graphErr = graphExpansionSearch(ctx, tx, opts.Query, candidatePool, opts.Domain, opts.Project, opts.AsOf)
+		graphIDs, graphErr = graphExpansionSearch(ctx, tx, opts.Query, candidatePool, opts.filter(), opts.AsOf)
 	}
 
 	// Módulo B — rerank do canal do grafo (cross-encoder, PRÉ-FUSÃO). ADITIVO e gated
@@ -199,6 +203,12 @@ func (s *Service) runHybrid(ctx context.Context, tx pgx.Tx, opts Options, out *[
 			graphIDs = s.rerankGraphChannel(ctx, tx, opts.Query, graphIDs, rk)
 		}
 	}
+
+	// Fatos como índice: troca cada fato pelo trecho original da mesma página,
+	// em todos os canais, ANTES da fusão (um trecho achado direto E via fato soma
+	// nos dois canais do RRF).
+	mapped := factsToParents(ctx, tx, vecIDs, ftsIDs, entIDs, dateIDs, graphIDs)
+	vecIDs, ftsIDs, entIDs, dateIDs, graphIDs = mapped[0], mapped[1], mapped[2], mapped[3], mapped[4]
 
 	// Se TODOS falharam, retorna erros wrapped
 	if vecErr != nil && ftsErr != nil && entErr != nil {
@@ -345,7 +355,7 @@ func loadChunkContent(ctx context.Context, tx pgx.Tx, ids []int64) (map[int64]st
 
 // rerankGraphChannel reordena os chunks do canal do grafo pela relevância semântica
 // à query (cross-encoder), pra o canal entrar LIMPO no RRF — relevância real, não só
-// hop-decay. Reusa o reranker já configurado (jina-reranker-v3). Falha graceful:
+// hop-decay. Reusa o reranker já configurado (jina-reranker-v3.5). Falha graceful:
 // qualquer erro/vazio → ordem original (nunca degrada o canal).
 func (s *Service) rerankGraphChannel(ctx context.Context, tx pgx.Tx, query string, ids []int64, reranker rerank.Provider) []int64 {
 	contents, err := loadChunkContent(ctx, tx, ids)
@@ -481,4 +491,64 @@ func logChannelContribution(query string, lists [][]int64, names []string, final
 		attrs = append(attrs, names[i]+"_covers", len(inChannel[i]), names[i]+"_excl", exclusive)
 	}
 	slog.Info("search: channel contribution", attrs...)
+}
+
+// factsToParents aplica o modo "index" às listas de canais: cada chunk de fato
+// vira o trecho original (não-fato) da MESMA página com embedding mais próximo
+// do fato; duplicatas mantêm a melhor posição. Fato sem pai (página sem trecho
+// embedado) é descartado. Fora do modo index, ou em erro, devolve as listas
+// como vieram (graceful — a busca não pode cair por causa dos fatos).
+func factsToParents(ctx context.Context, tx pgx.Tx, lists ...[]int64) [][]int64 {
+	if factMode != "index" {
+		return lists
+	}
+	var all []int64
+	for _, l := range lists {
+		all = append(all, l...)
+	}
+	if len(all) == 0 {
+		return lists
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT f.id, COALESCE((
+			SELECT s.id FROM chunks s
+			WHERE s.page_id = f.page_id
+			  AND s.metadata->>'kind' IS DISTINCT FROM 'fact'
+			  AND s.embedding IS NOT NULL
+			ORDER BY s.embedding <=> f.embedding
+			LIMIT 1), 0)
+		FROM chunks f
+		WHERE f.id = ANY($1) AND f.metadata->>'kind' = 'fact'`, all)
+	if err != nil {
+		slog.Warn("search: resolver pais dos fatos falhou; mantendo fatos", "err", err)
+		return lists
+	}
+	defer rows.Close()
+	parent := map[int64]int64{}
+	for rows.Next() {
+		var fid, pid int64
+		if err := rows.Scan(&fid, &pid); err != nil {
+			slog.Warn("search: scan pais dos fatos", "err", err)
+			return lists
+		}
+		parent[fid] = pid
+	}
+	if rows.Err() != nil || len(parent) == 0 {
+		return lists
+	}
+	out := make([][]int64, len(lists))
+	for i, l := range lists {
+		seen := make(map[int64]bool, len(l))
+		for _, id := range l {
+			if p, isFact := parent[id]; isFact {
+				id = p
+			}
+			if id == 0 || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out[i] = append(out[i], id)
+		}
+	}
+	return out
 }

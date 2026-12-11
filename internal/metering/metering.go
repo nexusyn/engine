@@ -7,6 +7,7 @@ package metering
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"regexp"
@@ -158,6 +159,28 @@ func SanitizeAgentSlug(s string) string {
 // (= global/geral).
 func SanitizeProjectSlug(s string) string {
 	return SanitizeAgentSlug(s)
+}
+
+// userIDRe é a allowlist do user_id (usuário final do app do cliente). Aceita os
+// formatos comuns de identificador: UUID, e-mail, "auth0|abc", número.
+var userIDRe = regexp.MustCompile(`^[A-Za-z0-9._@:|+-]{1,128}$`)
+
+// ErrInvalidUserID indica user_id fora do formato aceito.
+var ErrInvalidUserID = errors.New("user_id inválido: use até 128 caracteres entre letras, números e . _ @ : | + -")
+
+// NormalizeUserID valida o user_id. Vazio → "" (memória da org). Diferente do slug de
+// projeto, NÃO normaliza nem descarta silenciosamente: um user_id alterado ou
+// descartado mudaria o escopo da memória (uma memória privada viraria da org).
+// Inválido → erro, e a borda responde 400.
+func NormalizeUserID(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	if !userIDRe.MatchString(s) {
+		return "", ErrInvalidUserID
+	}
+	return s, nil
 }
 
 func ResolveAgent(ctx context.Context, pool *pgxpool.Pool, orgID int64, slug string) (int64, error) {

@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/nexusyn/engine/internal/core/search"
 )
 
 // HealthResponse é o payload retornado pelo /health.
@@ -22,6 +24,10 @@ type HealthResponse struct {
 	Version   string    `json:"version,omitempty"` // setado pelo main via ldflags
 	Commit    string    `json:"commit,omitempty"`  // git SHA curto
 	Timestamp time.Time `json:"timestamp"`
+	// Search: "ok" ou "degraded" (o canal vetorial falhou nos últimos 30 min e a busca
+	// está respondendo só com texto/entidades/datas). Não muda o status HTTP: o processo
+	// está de pé; isso é sinal de qualidade, não de vida.
+	Search string `json:"search"`
 }
 
 // HealthHandler retorna um handler stateless que sempre devolve 200 OK.
@@ -36,6 +42,10 @@ func HealthHandler(version, commit string) http.HandlerFunc {
 			Version:   version,
 			Commit:    commit,
 			Timestamp: time.Now().UTC(),
+			Search:    "ok",
+		}
+		if search.VetorDegradado(30 * time.Minute) {
+			resp.Search = "degraded"
 		}
 
 		w.Header().Set("Content-Type", "application/json")

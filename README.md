@@ -181,10 +181,11 @@ Add Nexusyn to your Cursor global or project configuration:
 
 ### Available MCP Tools
 
-* `add_memory` — Record a decision, convention, lesson, or fact tagged by `project` and `agent`.
-* `search_memory` — Query memories using hybrid search, returning grounded answers with sources.
+* `add_memory` — Record a decision, convention, lesson, or fact tagged by `project`, `agent` and optionally `user_id`. Pass a `topic` (or `supersedes`) to replace an older memory instead of stacking a contradicting one.
+* `search_memory` — Query memories using hybrid search, returning grounded answers with sources. `include_history` also returns replaced memories, in a separate list.
 * `get_guideline` — Retrieve organization/project-wide mandatory standards.
-* `update_memory` / `delete_memory` — In-place curation and correction of existing records.
+* `update_memory` / `delete_memory` — Curation and correction of existing records. Every edit keeps the previous version.
+* `memory_history` / `restore_memory` — See a memory's saved versions and what replaced it; restore a version or reopen a replaced memory.
 
 ---
 
@@ -248,6 +249,23 @@ Response:
 ```
 
 > **Streaming:** Real-time token streaming with Server-Sent Events (SSE) is available at `POST /v1/query/stream`.
+
+### 3. Keep Memory Current
+
+Facts change: the deploy moves, the plan changes, a decision is reversed. Nexusyn replaces the old memory without losing it.
+
+```bash
+# The newest memory with the same topic replaces the previous one
+curl -X POST http://localhost:8044/v1/ingest \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "content": "Production runs release 2.8.", "project": "mobile-app", "topic": "deploy/prod" }'
+```
+
+* The replaced memory leaves search, is kept as history and points to its replacement (`superseded_by`).
+* Every edit saves the previous text as a version: `GET /v1/memories/{id}/history`, `POST /v1/memories/{id}/restore`.
+* Compiled pages (wiki, lessons, decisions) built from a replaced memory are refreshed in the background.
+* Optional automatic detection (`NEXUS_SUPERSEDE_DETECT=shadow|on`, off by default) suggests replacements with an LLM. Review them at `GET /v1/supersede-candidates` or run `nexus supersede-scan` on an existing database.
 
 ---
 

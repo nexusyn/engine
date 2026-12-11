@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -24,6 +25,7 @@ type QueryRequest struct {
 	// MultiHop ativa decomposição em sub-queries via LLM (1 call extra).
 	// Útil pra perguntas multi-fato. Default false.
 	MultiHop bool `json:"multi_hop,omitempty"`
+	ScopeFields
 }
 
 // QueryHandler executa search + rerank + LLM grounded. Recebe pool pra resolver
@@ -46,6 +48,11 @@ func QueryHandler(svc *query.Service, pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 
+		userID, meta, ok := parseScope(w, req.ScopeFields)
+		if !ok {
+			return
+		}
+
 		// Quota mensal de queries (402 se estourada e enforcement ligado).
 		if !checkQueryQuota(w, r, pool, orgID) {
 			return
@@ -57,12 +64,15 @@ func QueryHandler(svc *query.Service, pool *pgxpool.Pool) http.HandlerFunc {
 			agentID, _ = resolveAgentID(r.Context(), pool, orgID, req.Agent)
 		}
 
+		started := time.Now()
 		resp, err := svc.Query(r.Context(), orgID, query.Options{
 			Question: req.Question,
 			Limit:    req.Limit,
 			Mode:     req.Mode,
 			Domain:   req.Domain,
 			Project:  metering.SanitizeProjectSlug(req.Project),
+			UserID:   userID,
+			Metadata: meta,
 			MultiHop: req.MultiHop,
 		})
 		if err != nil {
@@ -70,8 +80,10 @@ func QueryHandler(svc *query.Service, pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 
-		// Metering: 1 evento de query, com provider/model/latência da geração.
+		// Metering: 1 evento de query. latency_ms = só a geração do LLM (histórico);
+		// total_ms = ponta a ponta (busca + rerank + geração), o que o cliente espera.
 		recordUsage(r.Context(), pool, orgID, agentID, "query", resp.Usage.LLMProvider, resp.Usage.LLMModel, resp.Usage.LatencyMs, map[string]any{
+			"total_ms":   time.Since(started).Milliseconds(),
 			"tokens_in":  resp.Usage.TokensIn,
 			"tokens_out": resp.Usage.TokensOut,
 			"reranked":   resp.Usage.Reranked,

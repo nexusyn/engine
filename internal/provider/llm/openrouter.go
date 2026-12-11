@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -28,6 +30,53 @@ type OpenRouterProvider struct {
 	baseURL string
 	client  *http.Client
 	limiter *rate.Limiter
+
+	// effort = reasoning.effort quando o prompt não pede thinking ("" = não manda).
+	// Sem isso, modelos que raciocinam (MiniMax M3.1, DeepSeek, Gemini) gastam
+	// TODO o max_tokens em raciocínio e devolvem content vazio (finish=length).
+	effort string
+	// order fixa o provedor por trás do OpenRouter (ex.: "minimax"): cada um
+	// trata reasoning.effort de um jeito; o próprio MiniMax é o único que respeita.
+	order []string
+}
+
+// openRouterRequest = request OpenAI-compat + os campos próprios do OpenRouter.
+type openRouterRequest struct {
+	oaiRequest
+	Reasoning *openRouterReasoning `json:"reasoning,omitempty"`
+	Provider  *openRouterRouting   `json:"provider,omitempty"`
+}
+
+type openRouterReasoning struct {
+	Effort string `json:"effort"`
+}
+
+type openRouterRouting struct {
+	Order          []string `json:"order"`
+	AllowFallbacks bool     `json:"allow_fallbacks"`
+}
+
+// openRouterEffort lê OPENROUTER_REASONING_EFFORT: vazio = "low"; "off" = não
+// manda o campo (ex.: Claude, onde mandar effort LIGA o extended thinking).
+func openRouterEffort() string {
+	switch v := strings.TrimSpace(os.Getenv("OPENROUTER_REASONING_EFFORT")); v {
+	case "":
+		return "low"
+	case "off", "none":
+		return ""
+	default:
+		return v
+	}
+}
+
+func openRouterOrder() []string {
+	var out []string
+	for _, p := range strings.Split(os.Getenv("OPENROUTER_PROVIDER_ORDER"), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func NewOpenRouter(cfg config.ProviderConfig) *OpenRouterProvider {
@@ -49,6 +98,8 @@ func NewOpenRouter(cfg config.ProviderConfig) *OpenRouterProvider {
 		baseURL: baseURL,
 		client:  &http.Client{Timeout: timeout},
 		limiter: newLimiter(cfg.RateLimitRPS),
+		effort:  openRouterEffort(),
+		order:   openRouterOrder(),
 	}
 }
 
@@ -74,11 +125,19 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, prompt Prompt) (Resul
 	}
 	messages = append(messages, oaiMessage{Role: "user", Content: prompt.User})
 
-	body := oaiRequest{
+	body := openRouterRequest{oaiRequest: oaiRequest{
 		Model:       p.model,
 		Messages:    messages,
 		MaxTokens:   prompt.MaxTokens,
 		Temperature: prompt.Temperature,
+	}}
+	if prompt.ThinkingBudget > 0 && p.effort != "" {
+		body.Reasoning = &openRouterReasoning{Effort: "medium"}
+	} else if p.effort != "" {
+		body.Reasoning = &openRouterReasoning{Effort: p.effort}
+	}
+	if len(p.order) > 0 {
+		body.Provider = &openRouterRouting{Order: p.order, AllowFallbacks: true}
 	}
 	if prompt.JSONMode {
 		body.ResponseFormat = &oaiResponseFormat{Type: "json_object"}
@@ -126,8 +185,17 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, prompt Prompt) (Resul
 		return Result{}, errors.New("openrouter: resposta vazia (no choices)")
 	}
 
+	content := stripThinking(tr.Choices[0].Message.Content)
+	if strings.TrimSpace(content) == "" {
+		// Resposta vazia NUNCA vai para o cliente: vira erro retryable (502) e o
+		// router tenta o próximo provider. Caso típico: finish_reason=length com
+		// todo o orçamento gasto em raciocínio.
+		return Result{}, &HTTPError{Status: http.StatusBadGateway, Provider: "openrouter",
+			Body: "resposta vazia (finish_reason=" + tr.Choices[0].FinishReason + ")"}
+	}
+
 	return Result{
-		Content:   stripThinking(tr.Choices[0].Message.Content),
+		Content:   content,
 		Provider:  p.Name(),
 		Model:     p.model,
 		TokensIn:  tr.Usage.PromptTokens,

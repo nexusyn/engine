@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
+	"github.com/nexusyn/engine/internal/core/memver"
 	"github.com/nexusyn/engine/internal/job"
 	"github.com/nexusyn/engine/internal/metering"
 	"github.com/nexusyn/engine/internal/tenant"
@@ -25,12 +26,20 @@ type IngestRequest struct {
 	// Project = segmento de projeto dentro da org (ex: nexusyn/reachyn). Opcional;
 	// vazio = global/geral. Sanitizado (lowercase/kebab) antes de persistir.
 	Project string `json:"project,omitempty"`
+	// UserID = usuário final do app do cliente. Opcional; vazio = memória da org
+	// (vista por todos os usuários). Validado (400 se inválido), nunca descartado.
+	UserID string `json:"user_id,omitempty"`
 	// Agent = slug da IA que está salvando (claude/gemini/cursor/minimax/…),
 	// find-or-create na org. É como a memória fica amarrada à IA fonte.
 	Agent string `json:"agent,omitempty"`
 	// AgentID = alternativa por id numérico direto. Agent (slug) tem precedência.
 	AgentID  int64          `json:"agent_id,omitempty"`
 	Metadata map[string]any `json:"metadata,omitempty"`
+	// Topic = chave de assunto opcional ("reachyn/prod"): memória nova com o mesmo
+	// (project, user_id, topic) substitui a anterior sozinha (fica no histórico).
+	Topic string `json:"topic,omitempty"`
+	// Supersedes = ids de memórias que esta substitui (fecha e aponta para a nova).
+	Supersedes []int64 `json:"supersedes,omitempty"`
 }
 
 // IngestResponse retorna o job_id criado pra que cliente possa polar status (futuro).
@@ -79,6 +88,21 @@ func IngestHandler(pool *pgxpool.Pool) http.HandlerFunc {
 		if req.Title == "" {
 			req.Title = "Untitled" // default amigável
 		}
+		userID, uerr := metering.NormalizeUserID(req.UserID)
+		if uerr != nil {
+			writeError(w, http.StatusBadRequest, uerr.Error())
+			return
+		}
+		topic, terr := memver.NormalizeTopic(req.Topic)
+		if terr != nil {
+			writeError(w, http.StatusBadRequest, terr.Error())
+			return
+		}
+		supersedes, serr := memver.NormalizeSupersedes(req.Supersedes)
+		if serr != nil {
+			writeError(w, http.StatusBadRequest, serr.Error())
+			return
+		}
 
 		// Enforcement de storage (gated por NEXUS_ENFORCE_LIMITS; OFF por padrão).
 		// max_pages = 0 (ou sem linha em org_limits) = ilimitado. Fail-open: erro
@@ -116,7 +140,10 @@ func IngestHandler(pool *pgxpool.Pool) http.HandlerFunc {
 			Content:        req.Content,
 			Domain:         req.Domain,
 			Project:        metering.SanitizeProjectSlug(req.Project),
+			UserID:         userID,
 			Metadata:       req.Metadata,
+			Topic:          topic,
+			Supersedes:     supersedes,
 		}
 
 		// Insert o job — River vai persistir na DB e workers vão pickar

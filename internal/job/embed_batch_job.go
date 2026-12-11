@@ -150,7 +150,7 @@ func (w *EmbedBatchWorker) Work(ctx context.Context, job *river.Job[EmbedBatchAr
 	}
 
 	if total == 0 {
-		slog.Info("embed_batch: no pending chunks", "job_id", job.ID)
+		slog.Debug("embed_batch: no pending chunks", "job_id", job.ID) // o sweep periódico cai aqui quase sempre
 		return nil
 	}
 
@@ -178,7 +178,7 @@ func (w *EmbedBatchWorker) drainOneBatch(ctx context.Context, prov embed.Provide
 	type pending struct {
 		ID    int64
 		Text  string
-		OrgID int64 // só pra logs/métricas
+		OrgID int64 // logs/métricas + emissão do webhook ingest.indexed
 	}
 	var items []pending
 	for rows.Next() {
@@ -234,6 +234,13 @@ func (w *EmbedBatchWorker) drainOneBatch(ctx context.Context, prov embed.Provide
 		return 0, fmt.Errorf("embed_batch: commit: %w", err)
 	}
 
+	// Webhook ingest.indexed: páginas que ficaram 100% indexadas com este batch.
+	byOrg := make(map[int64][]int64)
+	for _, p := range items {
+		byOrg[p.OrgID] = append(byOrg[p.OrgID], p.ID)
+	}
+	emitIndexed(ctx, w.pool, byOrg)
+
 	return len(items), nil
 }
 
@@ -261,4 +268,22 @@ func EnqueueEmbedBatch(ctx context.Context, client *river.Client[pgx.Tx], delay 
 		return fmt.Errorf("enqueue embed batch: %w", err)
 	}
 	return nil
+}
+
+// NewEmbedSweepPeriodicJob agenda um EmbedBatch a cada interval (rede de
+// segurança). Corrida real (BEAM, 2026-11-19): 78 ingests simultâneos geraram
+// UM embed_batch; ele drenou, viu batch incompleto e terminou — os ingests que
+// gravaram chunks nesse meio-tempo tiveram o enqueue deduplicado contra o job
+// ainda running (o River EXIGE running no UniqueOpts.ByState) e 191 chunks
+// ficaram sem embedding para sempre, invisíveis à busca vetorial. O tick custa
+// uma query quando não há pendência, e a dedup do EmbedBatch impede acúmulo.
+func NewEmbedSweepPeriodicJob(interval time.Duration) *river.PeriodicJob {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	return river.NewPeriodicJob(
+		river.PeriodicInterval(interval),
+		func() (river.JobArgs, *river.InsertOpts) { return EmbedBatchArgs{}, nil },
+		&river.PeriodicJobOpts{RunOnStart: true},
+	)
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/nexusyn/engine/internal/metering"
 	"github.com/nexusyn/engine/internal/tenant"
 )
 
@@ -17,6 +18,7 @@ type memoryItem struct {
 	Title     string    `json:"title"`
 	Domain    string    `json:"domain"`
 	Project   string    `json:"project,omitempty"` // "" = global
+	UserID    string    `json:"user_id,omitempty"` // "" = memória da org
 	Agent     string    `json:"agent"`             // slug da IA que salvou ("" = sem agent)
 	Preview   string    `json:"preview"`
 	CreatedAt time.Time `json:"created_at"`
@@ -53,6 +55,22 @@ func pageFilter(orgID int64, domain, project, q, alias string) (string, []any) {
 	return where, args
 }
 
+// withUserID acrescenta o filtro ESTRITO de usuário final (user_id = X) ao WHERE do
+// pageFilter. Estrito como o de projeto no browse: gerenciar/exportar as memórias de
+// um usuário mostra exatamente as dele (sem as da org). Inválido → erro (400).
+func withUserID(where string, args []any, raw, alias string) (string, []any, error) {
+	userID, err := metering.NormalizeUserID(raw)
+	if err != nil || userID == "" {
+		return where, args, err
+	}
+	p := ""
+	if alias != "" {
+		p = alias + "."
+	}
+	args = append(args, userID)
+	return where + fmt.Sprintf(" AND %suser_id = $%d", p, len(args)), args, nil
+}
+
 // MemoriesListHandler — GET /v1/memories?domain=X&limit=N&q=texto: lista pages
 // (browse) com preview do conteúdo. Backing das telas Wiki (domain=wiki) e
 // Knowledge Base (domain=knowledge), além de um browse geral. `q` filtra por
@@ -74,6 +92,11 @@ func MemoriesListHandler(pool *pgxpool.Pool) http.HandlerFunc {
 		// Mesmo WHERE no count e no select → paginação correta (alias "p" por causa
 		// do JOIN com agents).
 		where, args := pageFilter(orgID, domain, project, q, "p")
+		where, args, err = withUserID(where, args, r.URL.Query().Get("user_id"), "p")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 
 		out := []memoryItem{}
 		total := 0
@@ -84,7 +107,7 @@ func MemoriesListHandler(pool *pgxpool.Pool) http.HandlerFunc {
 			}
 			listArgs := append(append([]any{}, args...), pg.Limit, pg.Offset)
 			rows, qerr := tx.Query(r.Context(), fmt.Sprintf(
-				`SELECT p.id, p.title, p.domain, COALESCE(p.project, ''), COALESCE(a.slug, ''), left(p.content, 400), p.created_at
+				`SELECT p.id, p.title, p.domain, COALESCE(p.project, ''), COALESCE(p.user_id, ''), COALESCE(a.slug, ''), left(p.content, 400), p.created_at
 				 FROM pages p LEFT JOIN agents a ON a.id = p.agent_id
 				 WHERE %s
 				 ORDER BY p.created_at DESC LIMIT $%d OFFSET $%d`,
@@ -95,7 +118,7 @@ func MemoriesListHandler(pool *pgxpool.Pool) http.HandlerFunc {
 			defer rows.Close()
 			for rows.Next() {
 				var m memoryItem
-				if serr := rows.Scan(&m.ID, &m.Title, &m.Domain, &m.Project, &m.Agent, &m.Preview, &m.CreatedAt); serr != nil {
+				if serr := rows.Scan(&m.ID, &m.Title, &m.Domain, &m.Project, &m.UserID, &m.Agent, &m.Preview, &m.CreatedAt); serr != nil {
 					return serr
 				}
 				out = append(out, m)
@@ -172,6 +195,11 @@ func MemoryIDsHandler(pool *pgxpool.Pool) http.HandlerFunc {
 		project := r.URL.Query().Get("project")
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		where, args := pageFilter(orgID, domain, project, q, "")
+		where, args, err = withUserID(where, args, r.URL.Query().Get("user_id"), "")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 
 		ids := []int64{}
 		err = tenant.RunWithTenantReadOnly(r.Context(), pool, orgID, func(tx pgx.Tx) error {

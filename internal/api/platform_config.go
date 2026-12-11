@@ -281,55 +281,57 @@ func PlatformModelConfigTestHandler(pool *pgxpool.Pool, cipher *secret.Cipher, c
 
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		start := time.Now()
-		var sample string
-		var terr error
-
-		switch req.Stage {
-		case "generation", "extraction":
-			prov, err := llm.BuildForWithKey(cfg.LLM, req.Provider, req.Model, key, req.BaseURL)
-			if err != nil {
-				writeJSON(w, http.StatusOK, platformConfigTestResponse{OK: false, Error: err.Error()})
-				return
-			}
-			res, e := prov.Complete(ctx, llm.Prompt{User: "Reply with the single word: pong", MaxTokens: 16, Temperature: 0})
-			terr = e
-			sample = trunc(res.Content, 80)
-		case "embed":
-			p, err := embed.BuildForKey(cfg.Embed, req.Provider, req.Model, key, req.BaseURL)
-			if err != nil {
-				writeJSON(w, http.StatusOK, platformConfigTestResponse{OK: false, Error: err.Error()})
-				return
-			}
-			vecs, e := p.Embed(ctx, []string{"ping"}, embed.InputTypeQuery)
-			terr = e
-			if e == nil && len(vecs) == 1 {
-				sample = fmt.Sprintf("%d dims", len(vecs[0]))
-			}
-		case "rerank":
-			p, err := rerank.BuildForKey(cfg.Rerank, cfg.Embed, req.Provider, req.Model, key, req.BaseURL)
-			if err != nil {
-				writeJSON(w, http.StatusOK, platformConfigTestResponse{OK: false, Error: err.Error()})
-				return
-			}
-			if p == nil {
-				writeJSON(w, http.StatusOK, platformConfigTestResponse{OK: false, Error: "rerank driver 'none' não testável"})
-				return
-			}
-			res, e := p.Rerank(ctx, "ping", []string{"pong", "ping"}, 1)
-			terr = e
-			if e == nil {
-				sample = fmt.Sprintf("%d resultado(s)", len(res))
-			}
-		}
-
-		lat := int(time.Since(start).Milliseconds())
-		if terr != nil {
-			writeJSON(w, http.StatusOK, platformConfigTestResponse{OK: false, LatencyMs: lat, Error: terr.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, platformConfigTestResponse{OK: true, LatencyMs: lat, Sample: sample})
+		writeJSON(w, http.StatusOK, probeStage(ctx, cfg, req.Stage, req.Provider, req.Model, key, req.BaseURL))
 	}
+}
+
+// probeStage faz UMA chamada mínima ao provedor da etapa (LLM: "pong" com 16 tokens;
+// embed: 1 palavra; rerank: 2 documentos) e devolve ok/latência/erro. Usado pelo
+// botão "testar conexão" do admin e pelo monitor de provedores (providers_health.go).
+func probeStage(ctx context.Context, cfg config.Config, stage, provider, model, key, baseURL string) platformConfigTestResponse {
+	start := time.Now()
+	var sample string
+	var terr error
+
+	switch stage {
+	case "generation", "extraction":
+		prov, err := llm.BuildForWithKey(cfg.LLM, provider, model, key, baseURL)
+		if err != nil {
+			return platformConfigTestResponse{OK: false, Error: err.Error()}
+		}
+		res, e := prov.Complete(ctx, llm.Prompt{User: "Reply with the single word: pong", MaxTokens: 16, Temperature: 0})
+		terr = e
+		sample = trunc(res.Content, 80)
+	case "embed":
+		p, err := embed.BuildForKey(cfg.Embed, provider, model, key, baseURL)
+		if err != nil {
+			return platformConfigTestResponse{OK: false, Error: err.Error()}
+		}
+		vecs, e := p.Embed(ctx, []string{"ping"}, embed.InputTypeQuery)
+		terr = e
+		if e == nil && len(vecs) == 1 {
+			sample = fmt.Sprintf("%d dims", len(vecs[0]))
+		}
+	case "rerank":
+		p, err := rerank.BuildForKey(cfg.Rerank, cfg.Embed, provider, model, key, baseURL)
+		if err != nil {
+			return platformConfigTestResponse{OK: false, Error: err.Error()}
+		}
+		if p == nil {
+			return platformConfigTestResponse{OK: false, Error: "rerank driver 'none' não testável"}
+		}
+		res, e := p.Rerank(ctx, "ping", []string{"pong", "ping"}, 1)
+		terr = e
+		if e == nil {
+			sample = fmt.Sprintf("%d resultado(s)", len(res))
+		}
+	}
+
+	lat := int(time.Since(start).Milliseconds())
+	if terr != nil {
+		return platformConfigTestResponse{OK: false, LatencyMs: lat, Error: terr.Error()}
+	}
+	return platformConfigTestResponse{OK: true, LatencyMs: lat, Sample: sample}
 }
 
 func trunc(s string, n int) string {
