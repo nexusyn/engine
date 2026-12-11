@@ -104,7 +104,12 @@ func Rechunk(ctx context.Context, tx pgx.Tx, orgID, pageID int64, content string
 	if _, err := tx.Exec(ctx, `DELETE FROM chunks WHERE page_id = $1 AND organization_id = $2`, pageID, orgID); err != nil {
 		return 0, fmt.Errorf("memver rechunk delete: %w", err)
 	}
-	chunks := ingest.ChunkText(content, ingest.DefaultChunkConfig())
+	// Título ATUAL (os chamadores fazem o UPDATE do título antes, na mesma tx).
+	var title string
+	if err := tx.QueryRow(ctx, `SELECT title FROM pages WHERE id = $1 AND organization_id = $2`, pageID, orgID).Scan(&title); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("memver rechunk title: %w", err)
+	}
+	chunks := ingest.WithTitle(title, ingest.ChunkText(content, ingest.DefaultChunkConfig()))
 	for _, c := range chunks {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO chunks (organization_id, page_id, position, content, dates) VALUES ($1, $2, $3, $4, $5)`,

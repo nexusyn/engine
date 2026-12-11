@@ -204,6 +204,10 @@ func (s *Service) runHybrid(ctx context.Context, tx pgx.Tx, opts Options, out *[
 		}
 	}
 
+	// Canal de assunto: a page vigente cujo topic aparece inteiro na query
+	// ("reachyn/prod" ← "Reachyn em produção"). No-op sem topic na org.
+	topicIDs, topicErr := topicSearch(ctx, tx, opts.Query, candidatePool, opts.filter())
+
 	// Fatos como índice: troca cada fato pelo trecho original da mesma página,
 	// em todos os canais, ANTES da fusão (um trecho achado direto E via fato soma
 	// nos dois canais do RRF).
@@ -244,6 +248,12 @@ func (s *Service) runHybrid(ctx context.Context, tx pgx.Tx, opts Options, out *[
 		lists = append(lists, graphIDs)
 		weights = append(weights, GraphExpansionWeight)
 		names = append(names, "graph")
+	}
+
+	if topicErr == nil && len(topicIDs) > 0 {
+		lists = append(lists, topicIDs)
+		weights = append(weights, TopicMatchWeight)
+		names = append(names, "topic")
 	}
 
 	// Fuse top candidatePool primeiro (não opts.Limit) pra deixar os boosts

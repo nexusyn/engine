@@ -148,7 +148,7 @@ func (w *IngestWorker) Work(ctx context.Context, job *river.Job[IngestArgs]) err
 	}
 
 	slug := ingest.Slug(args.Title)
-	chunks := ingest.ChunkText(content, ingest.DefaultChunkConfig())
+	chunks := ingest.WithTitle(args.Title, ingest.ChunkText(content, ingest.DefaultChunkConfig()))
 	if len(chunks) > maxIngestChunks {
 		slog.Warn("ingest: chunks truncados pelo limite", "from", len(chunks), "to", maxIngestChunks, "org_id", args.OrganizationID)
 		chunks = chunks[:maxIngestChunks]

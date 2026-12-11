@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nexusyn/engine/internal/core/memver"
+	"github.com/nexusyn/engine/internal/core/search"
 	"github.com/nexusyn/engine/internal/provider/llm"
 	"github.com/nexusyn/engine/internal/tenant"
 )
@@ -163,6 +164,12 @@ func TestFreshness_UpdateHistoryRestore(t *testing.T) {
 
 	require.NoError(t, w.Work(ctx, ingestWith(1, org, "estado", "versão 1 do estado", nil)))
 	id := idByTitle(ctx, t, admin, "estado")
+	chunk0 := func() string {
+		var c string
+		require.NoError(t, admin.QueryRow(ctx, `SELECT content FROM chunks WHERE page_id=$1 AND position=0`, id).Scan(&c))
+		return c
+	}
+	assert.Equal(t, "estado\n\nversão 1 do estado", chunk0(), "título no 1º chunk (busca acha pelo título)")
 	// aresta extraída do texto antigo
 	var e1, e2 int64
 	require.NoError(t, admin.QueryRow(ctx, `INSERT INTO entities (organization_id, slug, kind, name) VALUES ($1,'a','concept','A') RETURNING id`, org).Scan(&e1))
@@ -181,6 +188,7 @@ func TestFreshness_UpdateHistoryRestore(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
+	assert.Equal(t, "estado\n\nversão 3 do estado", chunk0(), "rechunk mantém o título")
 	var openEdges int
 	require.NoError(t, admin.QueryRow(ctx, `SELECT count(*) FROM edges WHERE source_page_id=$1 AND valid_to IS NULL`, id).Scan(&openEdges))
 	assert.Equal(t, 0, openEdges, "arestas do texto antigo invalidadas")
@@ -342,6 +350,42 @@ func TestFreshness_DetectShadowEOn(t *testing.T) {
 	}
 	assert.False(t, loadPage(ctx, t, admin, velha).Current)
 	assert.True(t, loadPage(ctx, t, admin, extra).Current, "extends não fecha")
+	for _, c := range items {
+		if c.Verdict == "supersede" {
+			assert.Equal(t, 0.95, c.Confidence, "confiança sem perda de precisão (0046)")
+		}
+	}
+	var nBorda int
+	require.NoError(t, admin.QueryRow(ctx,
+		`SELECT count(*) FROM supersede_candidates WHERE verdict='supersede' AND confidence >= 0.95`).Scan(&nBorda))
+	assert.Equal(t, 1, nBorda, "a borda 0.95 entra no filtro >= 0.95")
+
+	// Cadeia: candidato cuja "nova" (velha) já foi substituída por nova → a
+	// antiga (extra) passa a apontar para a vigente no fim da cadeia.
+	var cand int64
+	require.NoError(t, admin.QueryRow(ctx,
+		`INSERT INTO supersede_candidates (organization_id, new_page_id, old_page_id, verdict, confidence, reason, source, status)
+		 VALUES ($1, $2, $3, 'supersede', 0.97, 'cadeia', 'scan', 'pending') RETURNING id`, org, velha, extra).Scan(&cand))
+	require.NoError(t, tenant.RunWithTenant(ctx, pool, org, func(tx pgx.Tx) error {
+		r, e := memver.ApplyCandidate(ctx, tx, org, cand)
+		assert.True(t, r.Applied)
+		assert.Equal(t, nova, r.NewPageID)
+		return e
+	}))
+	ex := loadPage(ctx, t, admin, extra)
+	assert.False(t, ex.Current)
+	assert.Equal(t, nova, *ex.SupersededBy)
+
+	// Cadeia que volta para a própria antiga: não aplica.
+	require.NoError(t, admin.QueryRow(ctx,
+		`INSERT INTO supersede_candidates (organization_id, new_page_id, old_page_id, verdict, confidence, reason, source, status)
+		 VALUES ($1, $2, $3, 'supersede', 0.97, 'ciclo', 'scan', 'pending') RETURNING id`, org, velha, nova).Scan(&cand))
+	require.NoError(t, tenant.RunWithTenant(ctx, pool, org, func(tx pgx.Tx) error {
+		r, e := memver.ApplyCandidate(ctx, tx, org, cand)
+		assert.False(t, r.Applied)
+		return e
+	}))
+	assert.True(t, loadPage(ctx, t, admin, nova).Current)
 }
 
 func TestFreshness_RefreshDerived(t *testing.T) {
@@ -427,4 +471,69 @@ func TestFreshness_RefreshDerived(t *testing.T) {
 	assert.Contains(t, ids, b, "fontes anteriores mantidas")
 	require.NoError(t, admin.QueryRow(ctx, `SELECT count(*) FROM page_revisions WHERE page_id=$1 AND reason='compile'`, wiki).Scan(&nrev))
 	assert.Equal(t, 1, nrev)
+}
+
+func TestFreshness_ChunkTitle(t *testing.T) {
+	ctx := context.Background()
+	appURL, adminURL, cleanup := setupPG(ctx, t)
+	defer cleanup()
+	org := seedOrg(ctx, t, adminURL)
+	pool, err := pgxpool.New(ctx, appURL)
+	require.NoError(t, err)
+	admin, err := pgxpool.New(ctx, adminURL)
+	require.NoError(t, err)
+	w := NewIngestWorker(pool, nil)
+
+	require.NoError(t, w.Work(ctx, ingestWith(1, org, "Reachyn prod em aaa", "ESTADO VIGENTE: detalhes.", nil)))
+	id := idByTitle(ctx, t, admin, "Reachyn prod em aaa")
+	chunk0 := func() string {
+		var c string
+		require.NoError(t, admin.QueryRow(ctx, `SELECT content FROM chunks WHERE page_id=$1 AND position=0`, id).Scan(&c))
+		return c
+	}
+	assert.Equal(t, "Reachyn prod em aaa\n\nESTADO VIGENTE: detalhes.", chunk0())
+
+	require.NoError(t, tenant.RunWithTenant(ctx, pool, org, func(tx pgx.Tx) error {
+		_, e := memver.Update(ctx, tx, memver.UpdateInput{OrgID: org, PageID: id, Title: "Reachyn prod em bbb", Content: "ESTADO VIGENTE: outro."})
+		return e
+	}))
+	assert.Equal(t, "Reachyn prod em bbb\n\nESTADO VIGENTE: outro.", chunk0(), "update usa o título novo")
+
+	var fts int
+	require.NoError(t, admin.QueryRow(ctx,
+		`SELECT count(*) FROM chunks WHERE page_id=$1 AND content_tsv @@ plainto_tsquery('english', 'bbb')`, id).Scan(&fts))
+	assert.Equal(t, 1, fts, "busca por texto acha o termo que só está no título")
+}
+
+func TestFreshness_TopicChannelNaBusca(t *testing.T) {
+	ctx := context.Background()
+	appURL, adminURL, cleanup := setupPG(ctx, t)
+	defer cleanup()
+	org := seedOrg(ctx, t, adminURL)
+	pool, err := pgxpool.New(ctx, appURL)
+	require.NoError(t, err)
+	admin, err := pgxpool.New(ctx, adminURL)
+	require.NoError(t, err)
+	w := NewIngestWorker(pool, nil)
+	topic := func(a *IngestArgs) { a.Topic = "reachyn/prod" }
+
+	require.NoError(t, w.Work(ctx, ingestWith(1, org, "Reachyn prod em aaa", "Deploy do editor.", topic)))
+	for i := 0; i < 5; i++ {
+		require.NoError(t, w.Work(ctx, ingestWith(int64(10+i), org, fmt.Sprintf("Deploy antigo %d", i),
+			"commit em produção do Reachyn, deploy feito, commit conferido em produção", nil)))
+	}
+	require.NoError(t, w.Work(ctx, ingestWith(2, org, "Reachyn prod em bbb", "Escolha do modelo do vídeo final.", topic)))
+	velha := idByTitle(ctx, t, admin, "Reachyn prod em aaa")
+	nova := idByTitle(ctx, t, admin, "Reachyn prod em bbb")
+	assert.False(t, loadPage(ctx, t, admin, velha).Current, "mesmo topic fecha a anterior")
+
+	svc := search.NewService(pool, nil)
+	rs, err := svc.Search(ctx, org, search.Options{Query: "qual commit do Reachyn está em produção", Mode: search.ModeHybrid, Limit: 10})
+	require.NoError(t, err)
+	require.NotEmpty(t, rs)
+	assert.Equal(t, nova, rs[0].PageID, "a vigente do assunto vem primeiro")
+	for _, r := range rs {
+		assert.NotEqual(t, velha, r.PageID, "a fechada não volta")
+	}
+
 }

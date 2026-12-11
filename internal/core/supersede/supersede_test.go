@@ -2,6 +2,7 @@ package supersede
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -84,4 +85,25 @@ func TestParseRefresh(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ActionRewrite, r.Action)
 	assert.Len(t, []rune(r.Content), maxRefreshRunes)
+}
+
+func TestParseRefreshComBlocoDeCodigoNoConteudo(t *testing.T) {
+	body := "Deploy:\n```bash\ngit pull\n```\nfim"
+	raw, _ := json.Marshal(map[string]string{"action": "rewrite", "title": "T", "content": body})
+	for _, in := range []string{string(raw), "```json\n" + string(raw) + "\n```", "Aqui está:\n" + string(raw)} {
+		r, err := ParseRefresh(in)
+		if err != nil {
+			t.Fatalf("parse %q: %v", in[:20], err)
+		}
+		if r.Action != ActionRewrite || r.Content != body {
+			t.Fatalf("got %q / %q", r.Action, r.Content)
+		}
+	}
+}
+
+func TestParseRefreshLimpaCabecalhoDoTitulo(t *testing.T) {
+	r, err := ParseRefresh(`{"action":"rewrite","title":"### [id 4620] GenPayload — guarda","content":"x"}`)
+	if err != nil || r.Title != "GenPayload — guarda" {
+		t.Fatalf("got %q, %v", r.Title, err)
+	}
 }
