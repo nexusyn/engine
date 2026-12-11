@@ -245,7 +245,7 @@ func persistPages(ctx context.Context, pool *pgxpool.Pool, insertClient *river.C
 					return derr
 				}
 			}
-			for _, c := range ingest.ChunkText(p.Content, ingest.DefaultChunkConfig()) {
+			for _, c := range ingest.WithTitle(title, ingest.ChunkText(p.Content, ingest.DefaultChunkConfig())) {
 				if _, e := tx.Exec(ctx,
 					`INSERT INTO chunks (organization_id, page_id, position, content, dates) VALUES ($1, $2, $3, $4, $5)`,
 					orgID, pageID, c.Position, c.Content, dateutil.DateSearchTokens(c.Content)); e != nil {

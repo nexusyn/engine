@@ -112,7 +112,7 @@ func loadResults(ctx context.Context, tx pgx.Tx, ids []int64, scores map[int64]f
 	}
 
 	sql := `
-		SELECT c.id, c.page_id, c.position, c.content, p.title, p.slug, p.domain, COALESCE(p.project, ''), COALESCE(p.user_id, '')
+		SELECT c.id, c.page_id, c.position, c.content, p.title, p.slug, p.domain, COALESCE(p.project, ''), COALESCE(p.user_id, ''), COALESCE(p.topic, '')
 		FROM chunks c
 		JOIN pages p ON p.id = c.page_id
 		WHERE c.id = ANY($1)`
@@ -131,7 +131,7 @@ func loadResults(ctx context.Context, tx pgx.Tx, ids []int64, scores map[int64]f
 	byID := make(map[int64]Result, len(ids))
 	for rows.Next() {
 		var r Result
-		if err := rows.Scan(&r.ChunkID, &r.PageID, &r.Position, &r.Content, &r.PageTitle, &r.PageSlug, &r.Domain, &r.Project, &r.UserID); err != nil {
+		if err := rows.Scan(&r.ChunkID, &r.PageID, &r.Position, &r.Content, &r.PageTitle, &r.PageSlug, &r.Domain, &r.Project, &r.UserID, &r.Topic); err != nil {
 			return nil, fmt.Errorf("load scan: %w", err)
 		}
 		r.Score = scores[r.ChunkID]

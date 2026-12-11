@@ -139,6 +139,7 @@ func (s *Service) QueryStream(ctx context.Context, orgID int64, opts Options) (<
 			}
 		}
 
+		preRerank := results
 		reranked := false
 		// 3. Rerank (opcional, mesma lógica do Query)
 		reranker := s.reranker
@@ -171,6 +172,7 @@ func (s *Service) QueryStream(ctx context.Context, orgID int64, opts Options) (<
 
 		// Sprint 1.3 — ordenar chunks por session date desc antes do prompt
 		SortByDateDesc(results)
+		results = pinCurrentTopics(opts.Question, results, preRerank, effectiveLimit)
 
 		// Sprint 1.5 — preference injection (mesma lógica do Query síncrono)
 		var knownFacts []PreferenceFact

@@ -116,6 +116,11 @@ func main() {
 			slog.Error("supersede-apply failed", "err", err)
 			os.Exit(1)
 		}
+	case "chunk-titles":
+		if err := runChunkTitles(args); err != nil {
+			slog.Error("chunk-titles failed", "err", err)
+			os.Exit(1)
+		}
 	case "dedup-entities":
 		if err := runDedupEntities(args); err != nil {
 			slog.Error("dedup-entities failed", "err", err)
@@ -156,6 +161,7 @@ Comandos:
   supersede-scan     Varre as memórias de uma org e sugere substituições (não fecha nada)
                      --org N [--project p] [--limit n] [--report arquivo.md] [--report-only]
   supersede-apply    Aplica substituições sugeridas (N2: precisa de --yes)
+  chunk-titles       Põe o título no 1º chunk das pages vigentes (N2: precisa de --yes)
                      --org N (--ids 1,2 | --all-pending --min-confidence 0.9) --yes
   version            Imprime versão
   help               Esta mensagem
@@ -346,7 +352,7 @@ func runServe(args []string) error {
 
 	// Middlewares globais
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP) //nolint:staticcheck // RealIP is used behind reverse proxy (Traefik)
+	r.Use(auth.RealClientIP) // não middleware.RealIP: confiava no X-Forwarded-For forjável
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(cfg.HTTP.WriteTimeout))
 

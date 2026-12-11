@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nexusyn/engine/internal/core/ingest"
 	"github.com/nexusyn/engine/internal/provider/llm"
 )
 
@@ -188,6 +189,8 @@ func ParseRefresh(raw string) (RefreshResult, error) {
 	if rs := []rune(r.Content); len(rs) > maxRefreshRunes {
 		r.Content = string(rs[:maxRefreshRunes])
 	}
+	// O prompt lista fontes como "### [id N] Título"; o modelo às vezes copia isso.
+	r.Title = ingest.CleanTitle(r.Title)
 	if rs := []rune(r.Title); len(rs) > 300 {
 		r.Title = string(rs[:300])
 	}
@@ -208,20 +211,27 @@ func writeDoc(b *strings.Builder, d Doc, maxRunes int) {
 	b.WriteString("\n\n")
 }
 
-// extractJSON tolera cercas ``` e prosa em volta.
+// extractJSON tolera cercas ``` e prosa em volta. Tenta primeiro o texto
+// inteiro: uma página de wiki com bloco de código tem ``` DENTRO do campo
+// content, e cortar na primeira cerca quebrava o JSON.
 func extractJSON(raw string) string {
 	s := strings.TrimSpace(raw)
-	if i := strings.Index(s, "```"); i >= 0 {
-		s = s[i+3:]
-		s = strings.TrimPrefix(s, "json")
-		if j := strings.LastIndex(s, "```"); j >= 0 {
-			s = s[:j]
+	if json.Valid([]byte(s)) {
+		return s
+	}
+	if strings.HasPrefix(s, "```") {
+		f := strings.TrimPrefix(strings.TrimPrefix(s, "```"), "json")
+		if j := strings.LastIndex(f, "```"); j >= 0 {
+			f = f[:j]
+		}
+		if f = strings.TrimSpace(f); json.Valid([]byte(f)) {
+			return f
 		}
 	}
 	if a := strings.Index(s, "{"); a >= 0 {
 		if b := strings.LastIndex(s, "}"); b > a {
-			s = s[a : b+1]
+			return strings.TrimSpace(s[a : b+1])
 		}
 	}
-	return strings.TrimSpace(s)
+	return s
 }

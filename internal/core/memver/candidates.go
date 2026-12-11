@@ -94,12 +94,10 @@ func ListCandidates(ctx context.Context, tx pgx.Tx, orgID int64, f ListFilter) (
 	var out []Candidate
 	for rows.Next() {
 		var c Candidate
-		var conf float32
 		if err := rows.Scan(&c.ID, &c.NewPageID, &c.NewTitle, &c.NewCreated, &c.OldPageID, &c.OldTitle, &c.OldCreated,
-			&c.Project, &c.Verdict, &conf, &c.Reason, &c.Source, &c.Status, &c.CreatedAt, &c.DecidedAt); err != nil {
+			&c.Project, &c.Verdict, &c.Confidence, &c.Reason, &c.Source, &c.Status, &c.CreatedAt, &c.DecidedAt); err != nil {
 			return nil, 0, err
 		}
-		c.Confidence = float64(conf)
 		out = append(out, c)
 	}
 	return out, total, rows.Err()
@@ -114,7 +112,8 @@ type ApplyResult struct {
 }
 
 // ApplyCandidate fecha a memória antiga apontando para a nova. Só aplica
-// veredicto supersede pendente, com a nova ainda vigente; se a antiga já estava
+// veredicto supersede pendente. Se a nova já foi substituída, segue a cadeia
+// (superseded_by) até a versão vigente; se a antiga já estava
 // fechada, só marca o candidato.
 func ApplyCandidate(ctx context.Context, tx pgx.Tx, orgID, candID int64) (ApplyResult, error) {
 	var r ApplyResult
@@ -136,15 +135,21 @@ func ApplyCandidate(ctx context.Context, tx pgx.Tx, orgID, candID int64) (ApplyR
 		r.Note = "veredicto 'extends' não fecha memória; use reject para tirar da fila"
 		return r, nil
 	}
-	var newLive bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pages WHERE id = $1 AND organization_id = $2 AND valid_to IS NULL)`,
-		r.NewPageID, orgID).Scan(&newLive); err != nil {
+	// A nova pode ter sido substituída depois (cadeia A→B→C): a antiga passa a
+	// apontar para a versão vigente no fim da cadeia, não fica de fora.
+	head, err := liveHead(ctx, tx, orgID, r.NewPageID)
+	if err != nil {
 		return r, err
 	}
-	if !newLive {
+	if head == 0 {
 		r.Note = "a memória nova não está mais vigente; nada aplicado"
 		return r, nil
 	}
+	if head == r.OldPageID {
+		r.Note = "a cadeia da memória nova volta para a antiga; nada aplicado"
+		return r, nil
+	}
+	r.NewPageID = head
 	closed, err := Close(ctx, tx, orgID, r.OldPageID, r.NewPageID, ReasonReview)
 	if err != nil {
 		return r, err
@@ -157,6 +162,36 @@ func ApplyCandidate(ctx context.Context, tx pgx.Tx, orgID, candID int64) (ApplyR
 		return r, fmt.Errorf("memver apply mark: %w", err)
 	}
 	return r, nil
+}
+
+// maxChainDepth limita a caminhada por superseded_by (proteção contra ciclo).
+const maxChainDepth = 50
+
+// liveHead segue superseded_by a partir de id até a versão vigente. Devolve 0
+// se a cadeia termina numa memória fechada sem sucessor (apagada) ou passa do
+// limite.
+func liveHead(ctx context.Context, tx pgx.Tx, orgID, id int64) (int64, error) {
+	for range maxChainDepth {
+		var live bool
+		var next *int64
+		err := tx.QueryRow(ctx,
+			`SELECT valid_to IS NULL, superseded_by FROM pages WHERE id = $1 AND organization_id = $2`,
+			id, orgID).Scan(&live, &next)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("memver chain: %w", err)
+		}
+		if live {
+			return id, nil
+		}
+		if next == nil || *next == id {
+			return 0, nil
+		}
+		id = *next
+	}
+	return 0, nil
 }
 
 // RejectCandidate tira o candidato da fila sem mexer nas memórias.

@@ -101,6 +101,7 @@ type Result struct {
 	Domain    string  `json:"domain"`
 	Project   string  `json:"project,omitempty"` // "" = global
 	UserID    string  `json:"user_id,omitempty"` // "" = da org
+	Topic     string  `json:"topic,omitempty"`   // assunto da page (versão vigente dele)
 	Score     float64 `json:"score"`             // score final (RRF ou raw)
 	Source    string  `json:"source"`            // "vector" | "fts" | "hybrid"
 }

@@ -265,6 +265,7 @@ curl -X POST http://localhost:8044/v1/ingest \
 * The replaced memory leaves search, is kept as history and points to its replacement (`superseded_by`).
 * Every edit saves the previous text as a version: `GET /v1/memories/{id}/history`, `POST /v1/memories/{id}/restore`.
 * Compiled pages (wiki, lessons, decisions) built from a replaced memory are refreshed in the background.
+* Search brings the current memory of a topic when the question mentions all its terms (`deploy/prod` ← "what is deployed to prod?"), ranks it first and marks it as the current state for the answer. Pick topic words people would ask with.
 * Optional automatic detection (`NEXUS_SUPERSEDE_DETECT=shadow|on`, off by default) suggests replacements with an LLM. Review them at `GET /v1/supersede-candidates` or run `nexus supersede-scan` on an existing database.
 
 ---

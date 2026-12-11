@@ -1,9 +1,7 @@
 package auth
 
 import (
-	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -44,19 +42,5 @@ func (l *authFailLimiter) blocked(ip string) bool { return l.get(ip).Tokens() < 
 // fail: consome 1 token do budget (chamado em cada falha de auth).
 func (l *authFailLimiter) fail(ip string) { l.get(ip).Allow() }
 
-// clientIP extrai o IP real do cliente. Atrás do Traefik: X-Forwarded-For (1º hop) / X-Real-IP.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
-	}
-	if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); xr != "" {
-		return xr
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
+// clientIP: ver ClientIP (cadeia lida da direita, só confia em proxy conhecido).
+func clientIP(r *http.Request) string { return ClientIP(r) }
